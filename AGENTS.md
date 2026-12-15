@@ -11,12 +11,11 @@
 
 **Design Philosophy**
 
-- Keep OpenAI-compatible routes as raw-byte passthrough whenever possible.
-- Do protocol translation only on explicit compatibility surfaces for non-Claude models such as `/v1/messages`, `/v1/messages/count_tokens`, and Amp Anthropic / Gemini provider routes. Native Claude models on Anthropic routes are forwarded directly.
+- Keep OpenAI-compatible routes as raw-byte passthrough whenever possible (except zero-quota synthetic health-probe short-circuiting).
+- Do protocol translation only on explicit compatibility surfaces for non-Claude models such as `/v1/messages`, `/v1/messages/count_tokens`, and Amp Anthropic / Gemini provider routes. Native Claude models on Anthropic routes are forwarded directly with filtered `anthropic-beta` / `anthropic-version` headers and body sanitization.
 - Route ownership should stay explicit. `src/api.rs` owns the top-level `/api/*` split, while `src/amp/mod.rs` and `src/droid/mod.rs` own only their respective compatibility surfaces.
-- Proxy Amp management traffic to `ampcode.com` by default. In `--amp-local` mode, serve the supported local `/api/*` subset, stub `/news.rss`, and fail loudly for unsupported Amp fallbacks instead of proxying them upstream.
-- Handle Droid `/api/llm/*` routes locally through Copilot-compatible adapters in all modes. Proxy non-LLM Droid control-plane traffic to Factory by default. In `--droid-local` mode, serve the supported local control-plane subset and fail loudly for unsupported Droid fallbacks instead of proxying them upstream.
-- Limit request inspection to the minimum needed for sticky inference and vision detection.
+- Block external Amp (`ampcode.com`) and Factory (`api.factory.ai`) management cloud forwarding by default so local and Kubernetes pods never emit surprise third-party egress. Enable `--amp-local` / `--droid-local` for sandboxed local handlers, or pass `--enable-amp-cloud` / `--enable-droid-cloud` explicitly when cloud management proxying is desired (always stripping proxy secrets, unrelated auth headers, and cookies).
+- Limit request inspection to the minimum needed for strict per-turn initiator classification, vision detection, and LiteLLM health-probe detection.
 
 ---
 
@@ -109,20 +108,35 @@ curl http://localhost:9876/v1/models
 ### Environment Variables
 
 ```bash
-# GitHub token (overrides file-based token)
+# Primary GitHub Copilot credential (recommended; takes top priority)
+export COPILOT_GITHUB_TOKEN=ghu_your_copilot_token
+
+# Or mounted Kubernetes Secret file path (2nd priority, ahead of saved device file)
+export COPILOT_GITHUB_TOKEN_FILE=/var/run/secrets/copilot/github_token
+
+# Fallback ambient GitHub token (only used if COPILOT_GITHUB_TOKEN*, saved file are absent)
 export GITHUB_TOKEN=your_github_token
 
-# Require an API key for the direct /v1/messages route
+# Uniform proxy access secret across all routes (required on non-loopback e.g. 0.0.0.0)
+export PROXY_API_KEY=your-secret-key
+export PROXY_API_KEY_FILE=/var/run/secrets/copilot/proxy_api_key
+# Legacy alias (also enforced uniformly across all routes when PROXY_API_KEY is unset)
 export ANTHROPIC_API_KEY=your-secret-key
 
-# Override Amp management upstream
-export AMP_UPSTREAM_URL=https://ampcode.com
+# Dedicated read-only GitHub token for --amp-local /api/internal/github-proxy/* (repos & search only)
+export AMP_GITHUB_TOKEN=ghp_readonly_repo_token
 
-# Override Droid / Factory control-plane upstream
+# Opt-in external management upstreams
+export ENABLE_AMP_CLOUD=false
+export AMP_UPSTREAM_URL=https://ampcode.com
+export ENABLE_DROID_CLOUD=false
 export FACTORY_UPSTREAM_URL=https://api.factory.ai
 
 # Override local Amp thread storage path
 export AMP_THREADS_DIR=~/.local/share/amp/threads
+
+# Configurable request & decompression body cap in MiB (default: 32)
+export MAX_BODY_SIZE_MB=32
 
 # Search backend credentials for --amp-local
 export JINA_API_KEY=your_jina_api_key
@@ -173,10 +187,10 @@ Axum Router
 2. **Top-level API routing is centralized**. `src/api.rs` owns `/api/{*path}` dispatch and delegates to Amp or Droid modules.
 3. **Compatibility logic is isolated**. Anthropic conversion lives in `src/claude.rs`; Gemini conversion lives in `src/gemini.rs`; shared LLM route handlers live in `src/llm.rs`; token estimation lives in `src/token_counter.rs`.
 4. **Amp and Droid integrations are split cleanly**. `src/amp/mod.rs` owns Amp-specific provider and management behavior; `src/droid/mod.rs` owns Droid-specific behavior; local management subsets live in `src/amp/local.rs` and `src/droid/local.rs`.
-5. **Sticky inference is opt-in by route**. Only chat/responses-style requests are inspected for `X-Initiator` and vision headers.
-6. **Token refresh is background-managed**. `TokenManager` owns the Copilot token lifecycle and refreshes automatically.
-7. **Response forwarding is unified**. `forward_response()` handles both buffered and SSE responses while stripping hop-by-hop headers.
-8. **The server enforces a 10 MiB body limit** with `RequestBodyLimitLayer` and enables request tracing with `TraceLayer`.
+5. **Strict per-turn initiator attribution**. Chat, Responses, Anthropic, and Gemini requests determine `X-Initiator` strictly from the active/final turn (`user` for new human prompts; `agent` for assistant/tool continuations, role-less Responses tool items, `tool_result` / `functionResponse` blocks, and verified subagents).
+6. **Token refresh & mid-session revocation recovery**. `TokenManager` proactively refreshes tokens before `min(refresh_in, expires_in) - 60s` and `ProxyClient` performs a single synchronized refresh + retry on both `401` and session-revoked `403` responses.
+7. **Response forwarding is unified**. `forward_response()` handles both buffered and SSE responses while stripping hop-by-hop headers and preserving named Responses SSE events without appending `[DONE]`.
+8. **Configurable 32 MiB body & decompression ceiling + security middleware**. `src/security.rs` enforces global browser `Origin` blocking, loopback `Host` DNS-rebinding protection, non-loopback startup key enforcement, and uniform `Bearer` / `x-api-key` authentication, alongside unauthenticated `/healthz` and `/readyz` probes and zero-quota LiteLLM `v1.110.4` synthetic probe interception (`src/health_probe.rs`).
 9. **Local Amp mode is opt-in and strict**. `--amp-local` enables `src/amp/local.rs` for thread search, markdown export, internal RPCs, telemetry, labels, attachments, durable thread workers, and user info backed by local Amp data. It also serves a local `/news.rss` stub. Any other unsupported Amp fallback route returns a loud `501 Not Implemented` error instead of proxying upstream.
 10. **Amp local web search is pluggable**. `--search-provider` selects `jina`, `tavily`, `brave`, `searxng`, `model`, or `none`; `--search-model` applies when the provider is `model` and defaults to `gpt-5-mini`.
 11. **Droid local mode is opt-in and strict**. `--droid-local` enables `src/droid/local.rs` for `whoami`, managed settings, feature flags, local session index reads, session create/update writes (including `archive`/`unarchive`/`privacy`/`git-ai/checkpoints`), telemetry, daemon heartbeat, integrations probe, agent readiness reports (empty page), and LLM bookkeeping endpoints. Any other unsupported non-LLM Droid route returns a loud `501 Not Implemented` error instead of proxying upstream. **No Droid path ever falls through to `ampcode.com`** — every top-level `/api/*` segment claimed by `droid::matches_api_path` is owned by the Droid branch in all modes.
@@ -188,19 +202,21 @@ src/
 ├── api.rs           # Top-level /api router that dispatches to Amp or Droid
 ├── main.rs          # CLI entry point and service management
 ├── lib.rs           # Library exports
-├── config.rs        # Token path, secure storage, environment loading
-├── auth.rs          # GitHub device flow, token exchange, token manager
-├── proxy.rs         # Copilot HTTP client and response forwarding
-├── initiator.rs     # Sticky inference and vision detection
-├── server.rs        # Main router, /v1 handler, Anthropic direct route handling
-├── claude.rs        # Anthropic <-> OpenAI conversion, native Claude passthrough detection, and Anthropic-style errors
+├── config.rs        # Credential precedence, atomic 0600 storage, container-safe IDs, path confinement
+├── security.rs      # Origin/Host DNS-rebinding guard, uniform Bearer/x-api-key auth, error shaping
+├── health_probe.rs  # /healthz, /readyz & zero-quota LiteLLM v1.110.4 synthetic probe interceptor
+├── auth.rs          # GitHub device flow, ClientIdentityProfile, token exchange & session manager
+├── proxy.rs         # Copilot HTTP client, 401/403 revocation retry & sanitized /v1/usage
+├── initiator.rs     # Strict per-turn X-Initiator classification and vision detection
+├── server.rs        # Main router, /v1 + /v1/v1 + root aliases, configurable body limit
+├── claude.rs        # Anthropic <-> OpenAI conversion, native Claude beta/body sanitizer & 529 handling
 ├── gemini.rs        # Gemini native API <-> OpenAI conversion
 ├── llm.rs           # Shared local OpenAI/Anthropic/Gemini route handlers
 ├── amp/
-│   ├── mod.rs       # Amp provider routing and Amp-specific management proxy
-│   └── local.rs     # Local Amp API handlers (--amp-local mode)
+│   ├── mod.rs       # Amp provider routing and opt-in Amp cloud management proxy
+│   └── local.rs     # Sandboxed local Amp API handlers (--amp-local mode)
 ├── droid/
-│   ├── mod.rs       # Droid LLM routing and Factory control-plane proxy
+│   ├── mod.rs       # Droid LLM routing and opt-in Factory control-plane proxy
 │   └── local.rs     # Local Droid control-plane handlers (--droid-local mode)
 ├── token_counter.rs # Local token estimation for Anthropic and Gemini routes
 ├── error.rs         # Shared internal error enum with OpenAI-style responses
@@ -394,40 +410,33 @@ Unsupported non-LLM Droid routes return `501 Not Implemented` instead of proxyin
 
 ### 8. Copilot Headers Are Mandatory
 
-**File**: `src/proxy.rs`
+**Files**: `src/auth.rs`, `src/proxy.rs`
 
-Every upstream Copilot request injects headers that emulate the VS Code Copilot extension:
+Both `/copilot_internal/v2/token` exchange and every upstream Copilot request share `ClientIdentityProfile`:
 
-- `editor-version: vscode/1.114.0`
-- `editor-plugin-version: copilot-chat/0.26.7`
-- `user-agent: GitHubCopilotChat/0.26.7`
-- `x-github-api-version: 2026-01-09`
 - `copilot-integration-id: vscode-chat`
-- `openai-intent: conversation-agent`
+- `editor-version: vscode/1.115.0` (`COPILOT_EDITOR_VERSION`)
+- `editor-plugin-version: copilot-chat/0.44.0` (`COPILOT_PLUGIN_VERSION`)
+- `user-agent: GitHubCopilotChat/0.44.0`
+- `x-github-api-version: 2026-08-01` (`COPILOT_API_VERSION` — unlocks 1M long-context catalog & billing tiers)
+- `openai-intent: conversation-agent` (on CAPI requests)
 
 The proxy also sets:
 
-- `X-Initiator: user|agent`
+- `X-Initiator: user|agent` on inference calls (omitted on `/models`, `/embeddings`, `/v1/messages/count_tokens`)
 - `Copilot-Vision-Request: true` for vision inputs
 
-### 9. Sticky Inference Is Minimal And Route-Aware
+### 9. Strict Per-Turn Initiator Attribution
 
-**Files**: `src/initiator.rs`, `src/server.rs`, `src/amp/mod.rs`
+**Files**: `src/initiator.rs`, `src/gemini.rs`
 
-- OpenAI chat completions inspect `messages`
-- OpenAI responses inspect `input`
-- Anthropic requests infer from Anthropic message roles before conversion
-- Gemini requests infer `agent` when prior `model` turns exist
+`X-Initiator` is determined strictly from the **active/final turn** (legacy conversation-wide sticky mode is removed):
 
-Rules:
-
-- Any prior `assistant` or `tool` turn marks the request as `agent`
-- Otherwise it is `user`
+- Final turn is `assistant`, `tool`, `function`, Gemini `model`, role-less Responses tool/reasoning item (`function_call`, `function_call_output`, `mcp_call`, `reasoning`, etc.), `tool_result`, or `functionResponse` -> `agent`
+- Genuine new human prompt (even in a multi-turn conversation) -> `user`
 - Invalid JSON falls back to `user`
 
-Additionally, first-turn requests from automated agent systems are detected
-via a two-condition check (identifying header + message content pattern) and
-overridden to `agent` even when no prior assistant messages exist:
+Additionally, verified automated subagent sessions are detected via a two-condition check (identifying header + message content pattern) and marked `agent`:
 
 - **Factory/Droid**: `x-factory-client` header present AND message content
   contains task worker/subagent markers (`"You are a worker assigned to
@@ -447,16 +456,18 @@ overridden to `agent` even when no prior assistant messages exist:
 
 GitHub token loading order:
 
-1. `GITHUB_TOKEN` environment variable
-2. `~/.local/share/copilot-api-proxy/github_token`
-3. Error if neither exists
+1. `COPILOT_GITHUB_TOKEN` environment variable
+2. `COPILOT_GITHUB_TOKEN_FILE` mounted secret file path
+3. `~/.local/share/copilot-api-proxy/github_token` (`COPILOT_TOKEN_PATH` override)
+4. `GITHUB_TOKEN` ambient environment variable (last-resort fallback)
+5. Error if none exists
 
 Copilot token lifecycle:
 
-1. `TokenManager::new()` exchanges the GitHub token immediately
-2. The result is stored in `Arc<RwLock<Option<CopilotToken>>>`
-3. A background task refreshes at `refresh_in - 60` seconds, clamped to at least 1 second
-4. Failed refreshes are retried after 30 seconds
+1. `TokenManager` exchanges the GitHub token immediately with `ClientIdentityProfile` headers
+2. Stores `token`, `api_base`, `refresh_at`, and `expires_at` in `Arc<RwLock<Option<CopilotToken>>>`
+3. Background task refreshes at `min(refresh_in, expires_in) - 60` seconds, clamped to `>= 1s`
+4. Upstream `401` or session-revoked `403` triggers one synchronized `force_refresh` + single retry
 5. `Drop` aborts the refresh task
 
 The token exchange request uses:
@@ -464,6 +475,11 @@ The token exchange request uses:
 ```text
 GET https://api.github.com/copilot_internal/v2/token
 Authorization: token {github_token}
+copilot-integration-id: vscode-chat
+editor-version: vscode/1.115.0
+editor-plugin-version: copilot-chat/0.44.0
+user-agent: GitHubCopilotChat/0.44.0
+x-github-api-version: 2026-08-01
 ```
 
 ### 11. Response Forwarding Filters Hop-By-Hop Headers
@@ -517,10 +533,11 @@ GitHub OAuth token -> Copilot API token:
 GET https://api.github.com/copilot_internal/v2/token
 Authorization: token {github_token}
 Accept: application/json
-editor-version: vscode/1.114.0
-editor-plugin-version: copilot-chat/0.26.7
-user-agent: GitHubCopilotChat/0.26.7
-x-github-api-version: 2026-01-09
+copilot-integration-id: vscode-chat
+editor-version: vscode/1.115.0
+editor-plugin-version: copilot-chat/0.44.0
+user-agent: GitHubCopilotChat/0.44.0
+x-github-api-version: 2026-08-01
 ```
 
 Expected response shape:

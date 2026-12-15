@@ -259,15 +259,26 @@ pub async fn handle_local_api(
 }
 
 fn handle_create_session(body: &Bytes) -> Response {
-    let id = serde_json::from_slice::<serde_json::Value>(body)
+    let supplied_id = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .and_then(|value| {
             value
                 .get("id")
                 .and_then(|id| id.as_str())
                 .map(ToString::to_string)
-        })
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        });
+    let id = match supplied_id {
+        Some(raw) => match crate::config::SafeStorageIdentifier::parse(&raw) {
+            Ok(valid) => valid.as_str().to_string(),
+            Err(_) => {
+                return invalid_local_request(
+                    "/api/sessions/create",
+                    "invalid session id in create body",
+                );
+            }
+        },
+        None => uuid::Uuid::new_v4().to_string(),
+    };
 
     Json(serde_json::json!({
         "id": id,
@@ -387,6 +398,7 @@ fn handle_update_title(state: &LocalDroidState, path: &str, body: &Bytes) -> Res
     let Some(session_id) = path
         .strip_prefix("sessions/")
         .and_then(|rest| rest.strip_suffix("/update-title"))
+        .filter(|id| crate::config::SafeStorageIdentifier::parse(id).is_ok())
     else {
         return invalid_local_request(
             "/api/sessions/{id}/update-title",
@@ -422,7 +434,7 @@ fn handle_mission_metadata(path: &str, body: &Bytes) -> Response {
     if path
         .strip_prefix("sessions/")
         .and_then(|rest| rest.strip_suffix("/mission/metadata"))
-        .filter(|session_id| !session_id.is_empty() && !session_id.contains('/'))
+        .filter(|session_id| crate::config::SafeStorageIdentifier::parse(session_id).is_ok())
         .is_none()
     {
         return invalid_local_request(
@@ -479,11 +491,13 @@ fn is_session_pin(path: &str) -> bool {
 
 fn resolve_factory_home() -> PathBuf {
     if let Some(path) = std::env::var_os("FACTORY_HOME_OVERRIDE") {
-        return PathBuf::from(path);
+        if !path.is_empty() {
+            return PathBuf::from(path);
+        }
     }
 
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
+    crate::config::optional_home_dir()
+        .unwrap_or_else(std::env::temp_dir)
         .join(".factory")
 }
 

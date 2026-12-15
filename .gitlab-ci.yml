@@ -1,0 +1,142 @@
+# GitLab CI/CD Pipeline for copilot-api-proxy
+# Target runner pool: Kubernetes rootless executor (`k8s`, `on-prem`, `linux`)
+# Target registry:    gitlab-registry-agv.ndc.se
+
+stages:
+  - prepare
+  - verify-and-build
+  - publish
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+variables:
+  REGISTRY_HOST: "gitlab-registry-agv.ndc.se"
+  IMAGE_REPO: "${REGISTRY_HOST}/${CI_PROJECT_PATH}"
+  CI_TOOLBOX_IMAGE: "localhost:5000/ci-toolbox:latest"
+  RUST_BUILDER_IMAGE: "rust:1-trixie"
+  RUNTIME_BASE_IMAGE: "debian:trixie-slim"
+  CRANE_IMAGE: "gcr.io/go-containerregistry/crane:debug"
+  CA_BUNDLE_PATH: "${CI_PROJECT_DIR}/.ci/ca-bundle.crt"
+
+default:
+  tags:
+    - k8s
+    - on-prem
+    - linux
+
+# Stage 1: Export enterprise CA bundle (Zscaler/Aryaka + GitLab Server TLS CA)
+# from the node-local ci-toolbox image so rootless Cargo and Crane jobs trust
+# both upstream public registries/crates.io and gitlab-registry-agv.ndc.se.
+prepare:ca-bundle:
+  stage: prepare
+  image: "${CI_TOOLBOX_IMAGE}"
+  script:
+    - mkdir -p .ci
+    - cp /etc/ssl/certs/ca-certificates.crt "${CA_BUNDLE_PATH}"
+    - |
+      if [ -n "${CI_SERVER_TLS_CA_FILE:-}" ] && [ -f "${CI_SERVER_TLS_CA_FILE}" ]; then
+        printf '\n' >> "${CA_BUNDLE_PATH}"
+        cat "${CI_SERVER_TLS_CA_FILE}" >> "${CA_BUNDLE_PATH}"
+      fi
+    - test -s "${CA_BUNDLE_PATH}"
+  artifacts:
+    paths:
+      - .ci/ca-bundle.crt
+    expire_in: 1 day
+
+# Stage 2: Run full Rust unit + integration test suite, compile stripped release
+# binary within the runner's 2 CPU / 2 GiB memory envelope, smoke-test binary
+# security guards, and pack a deterministic OCI rootfs layer tarball.
+rust:test-and-build:
+  stage: verify-and-build
+  image: "${RUST_BUILDER_IMAGE}"
+  needs:
+    - job: prepare:ca-bundle
+      artifacts: true
+  variables:
+    SSL_CERT_FILE: "${CA_BUNDLE_PATH}"
+    CARGO_HTTP_CAINFO: "${CA_BUNDLE_PATH}"
+    CARGO_BUILD_JOBS: "2"
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    CARGO_PROFILE_RELEASE_LTO: "off"
+    CARGO_TERM_COLOR: "always"
+  script:
+    - rustc --version && cargo --version
+    - cargo test --locked
+    - cargo build --release --locked
+    - strip target/release/copilot-api-proxy
+    - ./target/release/copilot-api-proxy server --help >/dev/null
+    - |
+      if HOME="" ./target/release/copilot-api-proxy server --host 0.0.0.0 --port 19876 2>.ci/bind-check.err; then
+        echo "ERROR: expected unauthenticated 0.0.0.0 bind to fail" >&2
+        exit 1
+      fi
+      grep -q "Refusing to bind to non-loopback address" .ci/bind-check.err
+    - mkdir -p .ci/rootfs/usr/local/bin .ci/rootfs/etc/ssl/certs .ci/rootfs/app
+    - install -m 0755 target/release/copilot-api-proxy .ci/rootfs/usr/local/bin/copilot-api-proxy
+    - install -m 0644 "${CA_BUNDLE_PATH}" .ci/rootfs/etc/ssl/certs/ca-certificates.crt
+    - tar --owner=0 --group=0 -C .ci/rootfs -czf .ci/layer.tar.gz .
+    - rm -rf .ci/rootfs .ci/bind-check.err
+    - chmod 0777 .ci && chmod 0644 .ci/ca-bundle.crt .ci/layer.tar.gz
+  artifacts:
+    paths:
+      - .ci/ca-bundle.crt
+      - .ci/layer.tar.gz
+    expire_in: 1 day
+
+# Stage 3: Assemble non-root OCI image via Crane (works with cap_drop=["ALL"],
+# allowPrivilegeEscalation=false, privileged=false — no Docker daemon needed)
+# and push tags to gitlab-registry-agv.ndc.se.
+oci:push-registry:
+  stage: publish
+  image:
+    name: "${CRANE_IMAGE}"
+    entrypoint: [""]
+  needs:
+    - job: rust:test-and-build
+      artifacts: true
+  variables:
+    SSL_CERT_FILE: "${CA_BUNDLE_PATH}"
+    DOCKER_CONFIG: "/tmp/crane-docker-config"
+  script:
+    - mkdir -p "${DOCKER_CONFIG}"
+    - printf '%s' "${CI_REGISTRY_PASSWORD}" | crane auth login "${REGISTRY_HOST}" -u "${CI_REGISTRY_USER}" --password-stdin
+    - PRIMARY_TAG="${IMAGE_REPO}:${CI_COMMIT_SHORT_SHA}"
+    - |
+      crane mutate "${RUNTIME_BASE_IMAGE}" \
+        --platform linux/amd64 \
+        --append .ci/layer.tar.gz \
+        --entrypoint /usr/local/bin/copilot-api-proxy \
+        --cmd "server,--host,0.0.0.0,--port,9876" \
+        -e "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt" \
+        -u "65532:65532" \
+        -w "/app" \
+        --exposed-ports "9876/tcp" \
+        -l "org.opencontainers.image.title=copilot-api-proxy" \
+        -l "org.opencontainers.image.revision=${CI_COMMIT_SHA}" \
+        -l "org.opencontainers.image.source=${CI_PROJECT_URL}" \
+        -t "${PRIMARY_TAG}"
+    - crane tag "${PRIMARY_TAG}" "${CI_COMMIT_REF_SLUG}"
+    - |
+      if [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-main}" ]; then
+        crane tag "${PRIMARY_TAG}" "latest"
+      fi
+    - |
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        crane tag "${PRIMARY_TAG}" "${CI_COMMIT_TAG}"
+      fi
+    - DIGEST="$(crane digest "${PRIMARY_TAG}")"
+    - printf 'Published %s@%s\n' "${IMAGE_REPO}" "${DIGEST}" | tee .ci/image-digest.txt
+  after_script:
+    - rm -rf /tmp/crane-docker-config
+  artifacts:
+    paths:
+      - .ci/image-digest.txt
+    expire_in: 30 days

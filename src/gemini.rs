@@ -80,17 +80,23 @@ pub fn convert_gemini_request(
 
     let openai_body = convert_gemini_to_openai(&value, model, stream)?;
 
-    // Infer initiator: agent if there are model turns (multi-turn conversation)
-    let has_model_turn = value
+    // Strict final-turn initiator classification (`FR-005`):
+    // Only mark as `"agent"` if the final `contents` entry is a `model` turn or
+    // carries a `functionResponse` tool-result part; new human follow-up turns stay `"user"`.
+    let is_agent_turn = value
         .get("contents")
         .and_then(|v| v.as_array())
-        .map(|contents| {
-            contents
-                .iter()
-                .any(|c| c.get("role").and_then(|v| v.as_str()) == Some("model"))
-        })
-        .unwrap_or(false);
-    let initiator = if has_model_turn { "agent" } else { "user" };
+        .and_then(|contents| contents.last())
+        .is_some_and(|last| {
+            let role = last.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            if role == "model" {
+                return true;
+            }
+            last.get("parts")
+                .and_then(|v| v.as_array())
+                .is_some_and(|parts| parts.iter().any(|p| p.get("functionResponse").is_some()))
+        });
+    let initiator = if is_agent_turn { "agent" } else { "user" };
 
     // Check for vision (inlineData parts)
     let is_vision = value
@@ -833,7 +839,23 @@ mod tests {
         });
         let result =
             convert_gemini_request("gemini-3-flash", Bytes::from(body.to_string()), true).unwrap();
-        assert_eq!(result.initiator, "agent"); // has model turn
+        assert_eq!(result.initiator, "agent"); // ends with functionResponse
+
+        // Follow-up human text turn after a model response MUST classify as `"user"` (`FR-005`).
+        let followup_human = serde_json::json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "Hello"}]},
+                {"role": "model", "parts": [{"text": "Hi!"}]},
+                {"role": "user", "parts": [{"text": "Explain borrowing in Rust"}]},
+            ]
+        });
+        let human_res = convert_gemini_request(
+            "gemini-3-flash",
+            Bytes::from(followup_human.to_string()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(human_res.initiator, "user");
 
         let openai: Value = serde_json::from_slice(&result.body).unwrap();
         assert_eq!(openai["messages"][0]["role"], "system");

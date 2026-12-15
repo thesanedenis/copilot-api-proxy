@@ -1,11 +1,8 @@
-//! Amp CLI/IDE integration: provider routing and management proxy.
+//! Amp CLI/IDE integration: provider routing and opt-in management proxy.
 //!
-//! Amp CLI (ampcode.com) sends two kinds of requests:
-//! 1. Provider API requests: `/api/provider/{provider}/v1/...` (inference)
-//! 2. Management requests: `/api/auth/*`, `/api/threads/*`, `/threads/*`, etc.
-//!
-//! Provider requests are handled locally through Copilot (OpenAI + Anthropic).
-//! Unknown providers and management requests are proxied to ampcode.com.
+//! Provider API requests (`/api/provider/{provider}/v1/...`) are handled locally
+//! through Copilot. External management forwarding to `ampcode.com` is blocked
+//! by default unless `--enable-amp-cloud` is explicitly enabled (`FR-010`).
 
 pub mod local;
 
@@ -16,6 +13,7 @@ use crate::error::Error;
 use crate::gemini::{handle_gemini_count_tokens, parse_gemini_action};
 use crate::llm;
 use crate::proxy::forward_response;
+use crate::security::header_carries_proxy_secret;
 use crate::server::AppState;
 use axum::Json;
 use axum::Router;
@@ -27,12 +25,12 @@ use axum::routing::any;
 use reqwest::Client;
 
 // ---------------------------------------------------------------------------
-// Management proxy to ampcode.com
+// Opt-in Management proxy to ampcode.com (`FR-010`)
 // ---------------------------------------------------------------------------
 
 const AMPCODE_DEFAULT_UPSTREAM: &str = "https://ampcode.com";
 
-/// Hop-by-hop headers that should NOT be forwarded to ampcode.com upstream.
+/// Headers that MUST NEVER be forwarded to `ampcode.com` upstream (`FR-010`).
 const SKIP_FORWARD_HEADERS: &[&str] = &[
     "host",
     "transfer-encoding",
@@ -43,6 +41,11 @@ const SKIP_FORWARD_HEADERS: &[&str] = &[
     "te",
     "trailers",
     "upgrade",
+    "cookie",
+    "set-cookie",
+    "x-goog-api-key",
+    "authorization",
+    "x-api-key",
 ];
 
 /// Reverse proxy for Amp management routes (auth, threads, user, etc.).
@@ -59,76 +62,62 @@ impl Default for AmpManagementProxy {
 
 impl AmpManagementProxy {
     pub fn new() -> Self {
+        Self::with_upstream_url(
+            std::env::var("AMP_UPSTREAM_URL")
+                .unwrap_or_else(|_| AMPCODE_DEFAULT_UPSTREAM.to_string())
+                .trim_end_matches('/')
+                .to_string(),
+        )
+    }
+
+    pub fn with_upstream_url(upstream_url: String) -> Self {
         let client = Client::builder()
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .expect("Failed to create HTTP client for amp management proxy");
-        let upstream_url = std::env::var("AMP_UPSTREAM_URL")
-            .unwrap_or_else(|_| AMPCODE_DEFAULT_UPSTREAM.to_string())
-            .trim_end_matches('/')
-            .to_string();
         Self {
             client,
             upstream_url,
         }
     }
 
-    /// Forward a request to ampcode.com.
-    /// `path_and_query` should include the leading `/` and optional `?query`.
+    /// Forward a request to `ampcode.com` when `--enable-amp-cloud` is enabled (`FR-010`).
+    ///
+    /// Always strips inbound client `authorization`, `x-api-key`, `x-goog-api-key`,
+    /// `cookie`, and any header matching the proxy's own access secret; only injects
+    /// a resolved dedicated `AMP_API_KEY` / Amp secrets file key when available.
     pub async fn forward(
         &self,
         method: Method,
         path_and_query: &str,
         headers: HeaderMap,
         body: Bytes,
+        proxy_api_key: Option<&str>,
     ) -> Result<Response, Error> {
         let url = format!("{}{}", self.upstream_url, path_and_query);
 
-        // Log the request details
         tracing::debug!(
             target: "amp_proxy",
             method = %method,
             path = %path_and_query,
             body_size = body.len(),
-            "Forwarding request to ampcode.com"
+            "Forwarding request to ampcode.com (--enable-amp-cloud)"
         );
 
-        // Log request body if it's small and looks like JSON
-        if body.len() > 0 && body.len() < 4096 {
-            if let Ok(body_str) = std::str::from_utf8(&body) {
-                if body_str.trim_start().starts_with('{') || body_str.trim_start().starts_with('[')
-                {
-                    tracing::debug!(
-                        target: "amp_proxy",
-                        body = %body_str,
-                        "Request body"
-                    );
-                }
-            }
-        }
-
         let mut req = self.client.request(method.clone(), &url);
-
-        // Resolve upstream API key: AMP_API_KEY env → amp secrets file
         let upstream_key = resolve_ampcode_api_key();
 
-        // Forward headers, stripping hop-by-hop headers.
-        // Also strip auth headers when we have a resolved upstream key
-        // (we'll inject the resolved key instead).
         for (key, value) in headers.iter() {
             let k = key.as_str();
             if SKIP_FORWARD_HEADERS.contains(&k) {
                 continue;
             }
-            if upstream_key.is_some()
-                && (k == "authorization" || k == "x-api-key" || k == "x-goog-api-key")
-            {
+            if header_carries_proxy_secret(value, proxy_api_key) {
                 continue;
             }
             req = req.header(key, value);
         }
 
-        // Inject resolved upstream key if available
         if let Some(api_key) = &upstream_key {
             req = req.header("authorization", format!("Bearer {api_key}"));
             req = req.header("x-api-key", api_key);
@@ -136,7 +125,6 @@ impl AmpManagementProxy {
 
         let resp = req.body(body).send().await?;
 
-        // Log the response details
         tracing::debug!(
             target: "amp_proxy",
             method = %method,
@@ -149,10 +137,8 @@ impl AmpManagementProxy {
     }
 }
 
-/// Resolve the ampcode.com API key from available sources.
-/// Priority: `AMP_API_KEY` env var → `~/.local/share/amp/secrets.json`
+/// Resolve the `ampcode.com` API key from `AMP_API_KEY` or `~/.local/share/amp/secrets.json`.
 fn resolve_ampcode_api_key() -> Option<String> {
-    // 1. Environment variable
     if let Ok(key) = std::env::var("AMP_API_KEY") {
         let key = key.trim().to_string();
         if !key.is_empty() {
@@ -160,8 +146,7 @@ fn resolve_ampcode_api_key() -> Option<String> {
         }
     }
 
-    // 2. Amp secrets file (written by `amp login`)
-    let home = dirs::home_dir()?;
+    let home = crate::config::optional_home_dir()?;
     let secrets_path = home
         .join(".local")
         .join("share")
@@ -195,6 +180,32 @@ fn amp_local_fallback_response(method: &Method, path: &str, reason: impl Into<St
                     method, path, reason
                 ),
                 "type": "amp_local_unimplemented",
+                "path": path,
+                "method": method.as_str()
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn amp_cloud_disabled_response(method: &Method, path: &str, reason: impl Into<String>) -> Response {
+    let reason = reason.into();
+    tracing::warn!(
+        target: "amp_proxy",
+        method = %method,
+        path = %path,
+        reason = %reason,
+        "Blocked external ampcode.com fallback (--enable-amp-cloud is not set)"
+    );
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(serde_json::json!({
+            "error": {
+                "message": format!(
+                    "External Amp cloud forwarding is disabled for {} {} ({}). Pass --amp-local or --enable-amp-cloud.",
+                    method, path, reason
+                ),
+                "type": "external_cloud_disabled",
                 "path": path,
                 "method": method.as_str()
             }
@@ -242,7 +253,6 @@ fn is_browser_route(path: &str) -> bool {
 /// Create root-level Amp routes to merge into the main router.
 pub fn root_routes() -> Router<AppState> {
     Router::new()
-        // Root-level management routes that Amp CLI expects
         .route("/threads", any(management_handler))
         .route("/threads/{*path}", any(management_handler))
         .route("/threads.rss", any(management_handler))
@@ -259,7 +269,6 @@ pub fn root_routes() -> Router<AppState> {
 // Handlers
 // ---------------------------------------------------------------------------
 
-/// Dispatch Amp `/api/*` requests: provider routes go to Copilot, rest to ampcode.com.
 pub async fn handle_api_request(
     state: AppState,
     method: Method,
@@ -278,25 +287,13 @@ pub async fn handle_api_request(
     if let Some(rest) = path.strip_prefix("provider/")
         && let Some((provider, provider_path)) = rest.split_once('/')
     {
-        tracing::debug!(
-            target: "amp_proxy",
-            provider = %provider,
-            provider_path = %provider_path,
-            "Routing to provider handler"
-        );
-        return handle_provider(state, method, provider, provider_path, &uri, headers, body).await;
+        return handle_provider(state, method, provider, provider_path, uri, headers, body).await;
     }
 
-    // When amp-local mode is enabled, handle management routes locally
     if let Some(ref local_state) = state.amp_local
-        && local::should_handle_locally(&path)
+        && local::should_handle_locally(path)
     {
-        tracing::debug!(
-            target: "amp_proxy",
-            path = %path,
-            "Handling locally with amp-local"
-        );
-        return local::handle_local_api(local_state, &method, &path, uri.query(), &headers, &body)
+        return local::handle_local_api(local_state, &method, path, uri.query(), &headers, &body)
             .await;
     }
 
@@ -313,19 +310,26 @@ pub async fn handle_api_request(
         ));
     }
 
-    // Management route — proxy to ampcode.com
-    tracing::debug!(
-    target: "amp_proxy",
-        path = %path,
-        "Proxying management route to ampcode.com"
-    );
+    if !state.security.enable_amp_cloud {
+        return Ok(amp_cloud_disabled_response(
+            &method,
+            pq,
+            format!("unhandled /api path '{path}'"),
+        ));
+    }
+
     state
         .amp_management
-        .forward(method, pq, headers, body)
+        .forward(
+            method,
+            pq,
+            headers,
+            body,
+            state.security.proxy_api_key.as_deref(),
+        )
         .await
 }
 
-/// Handle root-level management routes (`/threads/*`, `/auth/*`, `/docs/*`, etc.).
 async fn management_handler(
     State(state): State<AppState>,
     method: Method,
@@ -338,21 +342,13 @@ async fn management_handler(
         .map(|pq| pq.as_str())
         .unwrap_or(uri.path());
 
-    if is_browser_route(uri.path()) {
-        let target = format!("{}{}", state.amp_management.upstream_url, pq);
-        tracing::debug!(
-            target: "amp_proxy",
-            method = %method,
-            path = %pq,
-            redirect = %target,
-            "Redirecting browser route to ampcode.com"
-        );
-        return Ok(Redirect::temporary(&target).into_response());
-    }
-
     if state.amp_local.is_some() {
         if uri.path() == "/news.rss" {
             return Ok(amp_local_stub_news_rss());
+        }
+        if is_browser_route(uri.path()) && state.security.enable_amp_cloud {
+            let target = format!("{}{}", state.amp_management.upstream_url, pq);
+            return Ok(Redirect::temporary(&target).into_response());
         }
         return Ok(amp_local_fallback_response(
             &method,
@@ -361,20 +357,31 @@ async fn management_handler(
         ));
     }
 
-    tracing::debug!(
-        target: "amp_proxy",
-        method = %method,
-        path = %pq,
-        "Proxying root-level management route to ampcode.com"
-    );
+    if !state.security.enable_amp_cloud {
+        return Ok(amp_cloud_disabled_response(
+            &method,
+            pq,
+            "root-level Amp route requires --enable-amp-cloud or --amp-local",
+        ));
+    }
+
+    if is_browser_route(uri.path()) {
+        let target = format!("{}{}", state.amp_management.upstream_url, pq);
+        return Ok(Redirect::temporary(&target).into_response());
+    }
 
     state
         .amp_management
-        .forward(method, pq, headers, body)
+        .forward(
+            method,
+            pq,
+            headers,
+            body,
+            state.security.proxy_api_key.as_deref(),
+        )
         .await
 }
 
-/// Route a provider request to the appropriate local handler or ampcode.com.
 async fn handle_provider(
     state: AppState,
     method: Method,
@@ -384,7 +391,6 @@ async fn handle_provider(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Error> {
-    // Strip version prefix: v1/, v1beta/, v1beta1/
     let api_path = path
         .strip_prefix("v1/")
         .or_else(|| path.strip_prefix("v1beta/"))
@@ -407,17 +413,27 @@ async fn handle_provider(
                     format!("unsupported Amp provider '{provider}'"),
                 ));
             }
-
-            // Unsupported provider — forward to ampcode.com
+            if !state.security.enable_amp_cloud {
+                return Ok(amp_cloud_disabled_response(
+                    &method,
+                    pq,
+                    format!("unsupported Amp provider '{provider}'"),
+                ));
+            }
             state
                 .amp_management
-                .forward(method, pq, headers, body)
+                .forward(
+                    method,
+                    pq,
+                    headers,
+                    body,
+                    state.security.proxy_api_key.as_deref(),
+                )
                 .await
         }
     }
 }
 
-/// Handle OpenAI provider requests via Copilot proxy.
 async fn handle_openai(
     state: AppState,
     method: Method,
@@ -429,7 +445,6 @@ async fn handle_openai(
     llm::handle_openai_passthrough(&state, method, api_path, uri.query(), &headers, body).await
 }
 
-/// Handle Anthropic/Claude provider requests: convert to OpenAI, forward via Copilot.
 async fn handle_anthropic(
     state: AppState,
     method: Method,
@@ -476,11 +491,9 @@ async fn handle_anthropic(
         }
     }
 
-    llm::handle_anthropic_compat(&state, method, api_path, uri.query(), &headers, body, false).await
+    llm::handle_anthropic_compat(&state, method, api_path, uri.query(), &headers, body).await
 }
 
-/// Handle Google/Gemini provider requests: convert Gemini native API to OpenAI,
-/// forward via Copilot, convert response back to Gemini format.
 async fn handle_google(
     state: AppState,
     method: Method,
@@ -489,7 +502,6 @@ async fn handle_google(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Error> {
-    // generateContent / streamGenerateContent
     if let Some((model, action)) = parse_gemini_action(api_path) {
         match action {
             "generateContent" | "streamGenerateContent" => {
@@ -517,11 +529,22 @@ async fn handle_google(
                         format!("unsupported Gemini action '{action}'"),
                     ));
                 }
-
-                // Unknown action — forward to ampcode.com
+                if !state.security.enable_amp_cloud {
+                    return Ok(amp_cloud_disabled_response(
+                        &method,
+                        pq,
+                        format!("unsupported Gemini action '{action}'"),
+                    ));
+                }
                 state
                     .amp_management
-                    .forward(method, pq, headers, body)
+                    .forward(
+                        method,
+                        pq,
+                        headers,
+                        body,
+                        state.security.proxy_api_key.as_deref(),
+                    )
                     .await
             }
         }
@@ -537,16 +560,26 @@ async fn handle_google(
                 "Gemini route did not match a supported local action",
             ));
         }
-
-        // Models listing, model info, etc. — forward to ampcode.com
+        if !state.security.enable_amp_cloud {
+            return Ok(amp_cloud_disabled_response(
+                &method,
+                pq,
+                "Gemini route did not match a supported local action",
+            ));
+        }
         state
             .amp_management
-            .forward(method, pq, headers, body)
+            .forward(
+                method,
+                pq,
+                headers,
+                body,
+                state.security.proxy_api_key.as_deref(),
+            )
             .await
     }
 }
 
-/// Rewrite the "model" field in a JSON request body.
 fn rewrite_model_in_body(body: &Bytes, new_model: &str) -> Bytes {
     if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body)
         && let Some(obj) = value.as_object_mut()

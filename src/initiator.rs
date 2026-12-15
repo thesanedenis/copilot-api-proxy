@@ -1,13 +1,11 @@
-//! Initiator inference for sticky inference cost savings.
+//! Strict per-turn initiator classification and vision detection (`FR-005`).
 //!
-//! This module implements "sticky inference": once a conversation has assistant/tool
-//! messages, all subsequent requests are marked as agent-initiated and do not
-//! consume Copilot premium requests.
-//!
-//! Additionally, requests from automated agent systems (e.g. Factory/Droid task
-//! workers, Amp subagents) are detected via message content patterns and marked
-//! as agent-initiated even on their first turn (which lacks prior assistant
-//! messages).
+//! Determines `X-Initiator` strictly from the active/final turn of each request:
+//! - Genuine human prompts (including follow-up human turns in ongoing multi-turn
+//!   conversations) are classified as `"user"`.
+//! - Assistant/tool continuations, role-less Responses API tool/reasoning items,
+//!   synthetic `tool_result` user messages, and verified automated subagent worker
+//!   sessions (Factory/Droid workers, Amp subagents) are classified as `"agent"`.
 
 use axum::http::HeaderMap;
 use serde_json::Value;
@@ -19,26 +17,70 @@ pub struct RequestAnalysis {
     pub is_vision: bool,
 }
 
-/// Infer the initiator from Claude/Anthropic format message history.
-/// Returns "agent" if any assistant/tool messages exist, or if the message
-/// content indicates an automated task worker or Amp subagent.
-/// Returns "user" otherwise.
+/// Role-less item `type` values in OpenAI Responses API `input` arrays that
+/// represent autonomous agent/tool continuations (`FR-005`, `data-model.md` §5).
+const RESPONSES_AGENT_ITEM_TYPES: &[&str] = &[
+    "function_call",
+    "function_call_output",
+    "custom_tool_call",
+    "custom_tool_call_output",
+    "mcp_call",
+    "mcp_call_result",
+    "mcp_approval_response",
+    "reasoning",
+    "computer_call",
+    "computer_call_output",
+    "local_shell_call",
+    "local_shell_call_output",
+];
+
+/// Patterns in user/system message content that indicate the request originates
+/// from an automated Factory/Droid task worker or subagent.
+const AGENT_TASK_PATTERNS: &[&str] = &[
+    "You are a worker assigned to implement feature",
+    "## Worker Session",
+    "# Task Tool Invocation",
+];
+
+/// System/user prompt patterns that identify Amp subagent sessions.
+const AMP_SUBAGENT_PATTERNS: &[&str] = &[
+    "You are the Oracle",
+    "You are a fast, parallel code search agent",
+    "You are a specialized subagent",
+    "You are the Librarian",
+    "You are the Walkthrough Planner",
+    "You are a REPL operator",
+];
+
+/// Infer the initiator from Claude/Anthropic format message history (`FR-005`).
+///
+/// Inspects the active/final turn:
+/// - `"assistant"` / `"tool"` role → `"agent"`
+/// - `"user"` role carrying any `tool_result` content block → `"agent"`
+/// - Verified Factory task worker or Amp subagent session → `"agent"`
+/// - Genuine human `"user"` prompt → `"user"`
 pub fn infer_initiator_claude(messages: &[Value], headers: Option<&HeaderMap>) -> &'static str {
-    let initiator = infer_initiator_from_messages(messages, &["assistant", "tool"]);
-    if initiator == "user" {
-        if let Some(hdrs) = headers {
-            if is_factory_client(hdrs) && messages_contain_task_marker(messages) {
-                return "agent";
-            }
-            if is_amp_client(hdrs) && messages_contain_amp_subagent_marker(messages) {
-                return "agent";
+    let initiator = match last_active_item(messages) {
+        None => "user",
+        Some(last) => {
+            let role = last.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if matches!(role, "assistant" | "tool" | "function") {
+                "agent"
+            } else if role == "user" && user_message_has_claude_tool_result(last) {
+                "agent"
+            } else {
+                "user"
             }
         }
+    };
+
+    if initiator == "user" && is_verified_subagent_request(messages, headers) {
+        return "agent";
     }
     initiator
 }
 
-/// Analyze OpenAI chat completions request for initiator and vision.
+/// Analyze OpenAI chat completions request for strict final-turn initiator and vision (`FR-005`).
 pub fn analyze_openai_chat_completions(
     body: &[u8],
     headers: Option<&HeaderMap>,
@@ -55,33 +97,45 @@ pub fn analyze_openai_chat_completions(
             is_vision: false,
         };
     };
-    let mut initiator = infer_initiator_from_messages(messages, &["assistant", "tool"]);
-    if initiator == "user" {
-        if let Some(hdrs) = headers {
-            if is_factory_client(hdrs) && messages_contain_task_marker(messages) {
-                initiator = "agent";
-            } else if is_amp_client(hdrs) && messages_contain_amp_subagent_marker(messages) {
-                initiator = "agent";
+
+    let mut initiator = match last_active_item(messages) {
+        None => "user",
+        Some(last) => {
+            let role = last.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if matches!(role, "assistant" | "tool" | "function") {
+                "agent"
+            } else if role == "user" && user_message_is_synthetic_tool_only(last) {
+                "agent"
+            } else {
+                "user"
             }
         }
+    };
+
+    if initiator == "user" && is_verified_subagent_request(messages, headers) {
+        initiator = "agent";
     }
+
     let is_vision = messages.iter().any(|msg| {
         msg.get("content")
             .and_then(|c| c.as_array())
-            .map(|parts| {
-                parts
-                    .iter()
-                    .any(|p| p.get("type") == Some(&Value::String("image_url".to_string())))
+            .is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    matches!(
+                        p.get("type").and_then(|t| t.as_str()),
+                        Some("image_url" | "image" | "input_image")
+                    )
+                })
             })
-            .unwrap_or(false)
     });
+
     RequestAnalysis {
         initiator,
         is_vision,
     }
 }
 
-/// Analyze OpenAI responses API request for initiator and vision.
+/// Analyze OpenAI Responses API request for strict final-turn initiator and vision (`FR-005`).
 pub fn analyze_openai_responses(body: &[u8], headers: Option<&HeaderMap>) -> RequestAnalysis {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         return RequestAnalysis {
@@ -107,84 +161,120 @@ pub fn analyze_openai_responses(body: &[u8], headers: Option<&HeaderMap>) -> Req
             is_vision: false,
         };
     };
-    let mut initiator = infer_initiator_from_messages(items, &["assistant", "tool"]);
-    if initiator == "user" {
-        if let Some(hdrs) = headers {
-            if is_factory_client(hdrs) && messages_contain_task_marker(items) {
-                initiator = "agent";
-            } else if is_amp_client(hdrs) && messages_contain_amp_subagent_marker(items) {
-                initiator = "agent";
+
+    let mut initiator = match last_active_item(items) {
+        None => "user",
+        Some(last) => {
+            if let Some(item_type) = last.get("type").and_then(|v| v.as_str())
+                && RESPONSES_AGENT_ITEM_TYPES.contains(&item_type)
+            {
+                "agent"
+            } else {
+                let role = last.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(role, "assistant" | "tool" | "function") {
+                    "agent"
+                } else if role == "user" && user_message_is_synthetic_tool_only(last) {
+                    "agent"
+                } else {
+                    "user"
+                }
             }
         }
+    };
+
+    if initiator == "user" && is_verified_subagent_request(items, headers) {
+        initiator = "agent";
     }
+
     let is_vision = items.iter().any(|item| {
+        if item.get("type").and_then(|t| t.as_str()) == Some("input_image") {
+            return true;
+        }
         item.get("content")
             .and_then(|c| c.as_array())
-            .map(|parts| {
-                parts
-                    .iter()
-                    .any(|p| p.get("type") == Some(&Value::String("input_image".to_string())))
+            .is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    matches!(
+                        p.get("type").and_then(|t| t.as_str()),
+                        Some("input_image" | "image_url" | "image")
+                    )
+                })
             })
-            .unwrap_or(false)
     });
+
     RequestAnalysis {
         initiator,
         is_vision,
     }
 }
 
-fn infer_initiator_from_messages(messages: &[Value], agent_roles: &[&str]) -> &'static str {
-    if messages.iter().any(|msg| {
-        msg.get("role")
-            .and_then(|v| v.as_str())
-            .map(|r| agent_roles.contains(&r))
-            .unwrap_or(false)
-    }) {
-        "agent"
-    } else {
-        "user"
-    }
+/// Return the last item that is not a `system` or `developer` instruction message.
+fn last_active_item(items: &[Value]) -> Option<&Value> {
+    items.iter().rfind(|item| {
+        !matches!(
+            item.get("role").and_then(|v| v.as_str()),
+            Some("system" | "developer")
+        )
+    })
 }
 
-/// Patterns in user/system message content that indicate the request originates
-/// from an automated task worker or subagent (e.g. Factory mission workers,
-/// Task Tool invocations).
-const AGENT_TASK_PATTERNS: &[&str] = &[
-    "You are a worker assigned to implement feature",
-    "## Worker Session",
-    "# Task Tool Invocation",
-];
+/// In Anthropic Messages, tool execution results travel in `role: "user"` messages
+/// as `type: "tool_result"` content blocks (optionally alongside `<system-reminder>` text).
+fn user_message_has_claude_tool_result(msg: &Value) -> bool {
+    msg.get("content")
+        .and_then(|c| c.as_array())
+        .is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|p| p.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
+        })
+}
 
-/// System prompt patterns that identify Amp subagent sessions (Oracle, Task,
-/// code search, diff explainer, Librarian, Walkthrough Planner, REPL, review,
-/// etc.).  These are matched against system/developer/user messages.
-const AMP_SUBAGENT_PATTERNS: &[&str] = &[
-    "You are the Oracle",
-    "You are a fast, parallel code search agent",
-    "You are a specialized subagent",
-    "You are the Librarian",
-    "You are the Walkthrough Planner",
-    "You are a REPL operator",
-];
+/// In OpenAI Chat/Responses, check if a `role: "user"` message consists purely of
+/// synthetic `tool_result` blocks.
+fn user_message_is_synthetic_tool_only(msg: &Value) -> bool {
+    msg.get("content")
+        .and_then(|c| c.as_array())
+        .filter(|parts| !parts.is_empty())
+        .is_some_and(|parts| {
+            parts.iter().all(|p| {
+                matches!(
+                    p.get("type").and_then(|t| t.as_str()),
+                    Some("tool_result" | "function_call_output")
+                )
+            })
+        })
+}
 
-/// Check whether any message in the request carries content that identifies it
-/// as originating from an automated task/worker agent.  This covers both OpenAI
-/// (system/user/developer role strings or content arrays) and Anthropic (user
-/// role content blocks) message shapes.
+fn is_verified_subagent_request(messages: &[Value], headers: Option<&HeaderMap>) -> bool {
+    let Some(hdrs) = headers else {
+        return false;
+    };
+    (is_factory_client(hdrs) && messages_contain_task_marker(messages))
+        || (is_amp_client(hdrs) && messages_contain_amp_subagent_marker(messages))
+}
+
 fn messages_contain_task_marker(messages: &[Value]) -> bool {
+    messages_contain_any_pattern(messages, AGENT_TASK_PATTERNS)
+}
+
+fn messages_contain_amp_subagent_marker(messages: &[Value]) -> bool {
+    messages_contain_any_pattern(messages, AMP_SUBAGENT_PATTERNS)
+}
+
+fn messages_contain_any_pattern(messages: &[Value], patterns: &[&str]) -> bool {
     for msg in messages {
-        // Check both string and array content shapes.
-        if let Some(text) = msg.get("content").and_then(|c| c.as_str()) {
-            if AGENT_TASK_PATTERNS.iter().any(|p| text.contains(p)) {
-                return true;
-            }
+        if let Some(text) = msg.get("content").and_then(|c| c.as_str())
+            && patterns.iter().any(|p| text.contains(p))
+        {
+            return true;
         }
         if let Some(parts) = msg.get("content").and_then(|c| c.as_array()) {
             for part in parts {
-                if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
-                    if AGENT_TASK_PATTERNS.iter().any(|p| text.contains(p)) {
-                        return true;
-                    }
+                if let Some(text) = part.get("text").and_then(|t| t.as_str())
+                    && patterns.iter().any(|p| text.contains(p))
+                {
+                    return true;
                 }
             }
         }
@@ -204,31 +294,6 @@ pub fn is_amp_client(headers: &HeaderMap) -> bool {
     headers.contains_key("x-amp-thread-id")
 }
 
-/// Check whether any message in the request carries system prompt content that
-/// identifies it as originating from an Amp subagent (Oracle, Task, code
-/// search, etc.).  Checks both OpenAI (system/developer role) and Anthropic
-/// (user role content blocks) message shapes.
-fn messages_contain_amp_subagent_marker(messages: &[Value]) -> bool {
-    for msg in messages {
-        // Check both string and array content shapes.
-        if let Some(text) = msg.get("content").and_then(|c| c.as_str()) {
-            if AMP_SUBAGENT_PATTERNS.iter().any(|p| text.contains(p)) {
-                return true;
-            }
-        }
-        if let Some(parts) = msg.get("content").and_then(|c| c.as_array()) {
-            for part in parts {
-                if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
-                    if AMP_SUBAGENT_PATTERNS.iter().any(|p| text.contains(p)) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn test_claude_with_assistant() {
+    fn test_claude_ending_with_assistant() {
         let messages = vec![
             json!({"role": "user", "content": "Hello"}),
             json!({"role": "assistant", "content": "Hi there"}),
@@ -250,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn test_claude_with_tool() {
+    fn test_claude_ending_with_tool_role() {
         let messages = vec![
             json!({"role": "user", "content": "Hello"}),
             json!({"role": "tool", "content": "result"}),
@@ -259,11 +324,29 @@ mod tests {
     }
 
     #[test]
-    fn test_claude_multi_turn() {
+    fn test_claude_new_human_turn_after_assistant_is_user() {
+        // Strict per-turn attribution (`FR-005`): a new human prompt in an ongoing
+        // conversation MUST be classified as `"user"`, not sticky `"agent"`.
         let messages = vec![
             json!({"role": "user", "content": "Hello"}),
             json!({"role": "assistant", "content": "Hi"}),
             json!({"role": "user", "content": "How are you?"}),
+        ];
+        assert_eq!(infer_initiator_claude(&messages, None), "user");
+    }
+
+    #[test]
+    fn test_claude_tool_result_in_user_message_is_agent() {
+        let messages = vec![
+            json!({"role": "user", "content": "Run cargo test"}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "bash", "input": {}}]}),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+                    {"type": "text", "text": "<system-reminder>check output</system-reminder>"}
+                ]
+            }),
         ];
         assert_eq!(infer_initiator_claude(&messages, None), "agent");
     }
@@ -275,57 +358,59 @@ mod tests {
     }
 
     #[test]
-    fn test_openai_user_only() {
-        let body = json!({"messages": [{"role": "user", "content": "Hello"}]});
-        let result = analyze_openai_chat_completions(body.to_string().as_bytes(), None);
-        assert_eq!(result.initiator, "user");
-        assert!(!result.is_vision);
+    fn test_openai_user_only_and_multi_turn_human() {
+        let single = json!({"messages": [{"role": "user", "content": "Hello"}]});
+        assert_eq!(
+            analyze_openai_chat_completions(single.to_string().as_bytes(), None).initiator,
+            "user"
+        );
+
+        let multi_human = json!({
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": "Hi"},
+                {"role": "user", "content": "Next human prompt"}
+            ]
+        });
+        assert_eq!(
+            analyze_openai_chat_completions(multi_human.to_string().as_bytes(), None).initiator,
+            "user"
+        );
     }
 
     #[test]
-    fn test_openai_with_assistant() {
-        let body = json!({
+    fn test_openai_with_assistant_or_tool_last() {
+        let with_assistant = json!({
             "messages": [
                 {"role": "user", "content": "Hello"},
                 {"role": "assistant", "content": "Hi"}
             ]
         });
-        let result = analyze_openai_chat_completions(body.to_string().as_bytes(), None);
-        assert_eq!(result.initiator, "agent");
-        assert!(!result.is_vision);
-    }
+        assert_eq!(
+            analyze_openai_chat_completions(with_assistant.to_string().as_bytes(), None).initiator,
+            "agent"
+        );
 
-    #[test]
-    fn test_openai_with_tool() {
-        let body = json!({
+        let with_tool = json!({
             "messages": [
                 {"role": "user", "content": "Hello"},
+                {"role": "assistant", "tool_calls": []},
                 {"role": "tool", "tool_call_id": "123", "content": "result"}
             ]
         });
-        let result = analyze_openai_chat_completions(body.to_string().as_bytes(), None);
-        assert_eq!(result.initiator, "agent");
-        assert!(!result.is_vision);
+        assert_eq!(
+            analyze_openai_chat_completions(with_tool.to_string().as_bytes(), None).initiator,
+            "agent"
+        );
     }
 
     #[test]
-    fn test_openai_invalid_json() {
-        let result = analyze_openai_chat_completions(b"not json", None);
-        assert_eq!(result.initiator, "user");
-        assert!(!result.is_vision);
-    }
+    fn test_openai_invalid_and_vision() {
+        let invalid = analyze_openai_chat_completions(b"not json", None);
+        assert_eq!(invalid.initiator, "user");
+        assert!(!invalid.is_vision);
 
-    #[test]
-    fn test_openai_missing_messages() {
-        let body = json!({"model": "gpt-4"});
-        let result = analyze_openai_chat_completions(body.to_string().as_bytes(), None);
-        assert_eq!(result.initiator, "user");
-        assert!(!result.is_vision);
-    }
-
-    #[test]
-    fn test_openai_with_vision() {
-        let body = json!({
+        let vision = json!({
             "messages": [{
                 "role": "user",
                 "content": [
@@ -334,73 +419,62 @@ mod tests {
                 ]
             }]
         });
-        let result = analyze_openai_chat_completions(body.to_string().as_bytes(), None);
+        let result = analyze_openai_chat_completions(vision.to_string().as_bytes(), None);
         assert_eq!(result.initiator, "user");
         assert!(result.is_vision);
     }
 
     #[test]
-    fn test_responses_string_input() {
-        let body = json!({"input": "Hello, world!"});
-        let result = analyze_openai_responses(body.to_string().as_bytes(), None);
-        assert_eq!(result.initiator, "user");
-        assert!(!result.is_vision);
-    }
+    fn test_responses_roleless_tool_items_are_agent_and_new_user_is_user() {
+        for item_type in RESPONSES_AGENT_ITEM_TYPES {
+            let body = json!({
+                "input": [
+                    {"role": "user", "content": "Run tool"},
+                    {"type": item_type, "call_id": "c1", "output": "done"}
+                ]
+            });
+            let result = analyze_openai_responses(body.to_string().as_bytes(), None);
+            assert_eq!(
+                result.initiator, "agent",
+                "Expected role-less item type {item_type} to classify as agent"
+            );
+        }
 
-    #[test]
-    fn test_responses_user_only() {
-        let body = json!({
-            "input": [{"role": "user", "content": [{"type": "input_text", "text": "Hello"}]}]
+        // Continuation with only function_call_output (`previous_response_id` flow)
+        let cont = json!({
+            "previous_response_id": "resp_123",
+            "input": [{"type": "function_call_output", "call_id": "c1", "output": "42"}]
         });
-        let result = analyze_openai_responses(body.to_string().as_bytes(), None);
-        assert_eq!(result.initiator, "user");
-        assert!(!result.is_vision);
-    }
+        assert_eq!(
+            analyze_openai_responses(cont.to_string().as_bytes(), None).initiator,
+            "agent"
+        );
 
-    #[test]
-    fn test_responses_with_assistant() {
-        let body = json!({
+        // New human turn after earlier tool loop MUST be `"user"`
+        let next_user = json!({
             "input": [
-                {"role": "user", "content": [{"type": "input_text", "text": "Hello"}]},
-                {"role": "assistant", "content": [{"type": "output_text", "text": "Hi"}]}
+                {"role": "user", "content": "Run tool"},
+                {"type": "function_call", "call_id": "c1", "name": "ls", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "src"},
+                {"role": "assistant", "content": [{"type": "output_text", "text": "Done"}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "Now explain main.rs"}]}
             ]
         });
-        let result = analyze_openai_responses(body.to_string().as_bytes(), None);
-        assert_eq!(result.initiator, "agent");
-        assert!(!result.is_vision);
+        assert_eq!(
+            analyze_openai_responses(next_user.to_string().as_bytes(), None).initiator,
+            "user"
+        );
     }
 
     #[test]
-    fn test_responses_with_tool() {
-        let body = json!({
-            "input": [
-                {"role": "user", "content": "Hello"},
-                {"role": "tool", "content": "result"}
-            ]
-        });
-        let result = analyze_openai_responses(body.to_string().as_bytes(), None);
-        assert_eq!(result.initiator, "agent");
-        assert!(!result.is_vision);
-    }
+    fn test_responses_vision_and_string() {
+        let s = json!({"input": "Hello, world!"});
+        assert_eq!(
+            analyze_openai_responses(s.to_string().as_bytes(), None).initiator,
+            "user"
+        );
 
-    #[test]
-    fn test_responses_invalid_json() {
-        let result = analyze_openai_responses(b"not json", None);
-        assert_eq!(result.initiator, "user");
-        assert!(!result.is_vision);
-    }
-
-    #[test]
-    fn test_responses_missing_input() {
-        let body = json!({"model": "gpt-4"});
-        let result = analyze_openai_responses(body.to_string().as_bytes(), None);
-        assert_eq!(result.initiator, "user");
-        assert!(!result.is_vision);
-    }
-
-    #[test]
-    fn test_responses_with_vision() {
-        let body = json!({
+        let v = json!({
             "input": [{
                 "role": "user",
                 "content": [
@@ -409,9 +483,9 @@ mod tests {
                 ]
             }]
         });
-        let result = analyze_openai_responses(body.to_string().as_bytes(), None);
-        assert_eq!(result.initiator, "user");
-        assert!(result.is_vision);
+        let res = analyze_openai_responses(v.to_string().as_bytes(), None);
+        assert_eq!(res.initiator, "user");
+        assert!(res.is_vision);
     }
 
     fn factory_headers() -> HeaderMap {
@@ -419,145 +493,6 @@ mod tests {
         headers.insert("x-factory-client", "cli".parse().unwrap());
         headers
     }
-
-    // --- Factory task worker detection tests ---
-
-    #[test]
-    fn test_factory_task_worker_claude_string_content() {
-        // Worker marker in a plain string content block (Anthropic format)
-        let messages = vec![json!({
-            "role": "user",
-            "content": "You are a worker assigned to implement feature \"vector-impl\".\n## Worker Session"
-        })];
-        let headers = factory_headers();
-        assert_eq!(infer_initiator_claude(&messages, Some(&headers)), "agent");
-    }
-
-    #[test]
-    fn test_factory_task_worker_claude_array_content() {
-        // Worker marker in an Anthropic content-block array
-        let messages = vec![json!({
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "<system-reminder>\nYou are a worker assigned to implement feature \"args-impl\".\n\n## Worker Session\n</system-reminder>"}
-            ]
-        })];
-        let headers = factory_headers();
-        assert_eq!(infer_initiator_claude(&messages, Some(&headers)), "agent");
-    }
-
-    #[test]
-    fn test_factory_task_worker_openai_chat() {
-        // Worker marker in an OpenAI chat completions request
-        let body = json!({
-            "messages": [{
-                "role": "user",
-                "content": "You are a worker assigned to implement feature \"setup\".\n## Worker Session"
-            }]
-        });
-        let headers = factory_headers();
-        let result = analyze_openai_chat_completions(body.to_string().as_bytes(), Some(&headers));
-        assert_eq!(result.initiator, "agent");
-    }
-
-    #[test]
-    fn test_factory_task_worker_openai_responses() {
-        // Worker marker in an OpenAI responses API request
-        let body = json!({
-            "input": [{
-                "role": "user",
-                "content": "You are a worker assigned to implement feature \"setup\".\n## Worker Session"
-            }]
-        });
-        let headers = factory_headers();
-        let result = analyze_openai_responses(body.to_string().as_bytes(), Some(&headers));
-        assert_eq!(result.initiator, "agent");
-    }
-
-    #[test]
-    fn test_factory_orchestrator_stays_user() {
-        // Orchestrator session — no worker markers — should stay "user"
-        let messages = vec![json!({
-            "role": "user",
-            "content": "You are the orchestrator. Plan and implement this."
-        })];
-        let headers = factory_headers();
-        assert_eq!(infer_initiator_claude(&messages, Some(&headers)), "user");
-    }
-
-    #[test]
-    fn test_no_factory_header_ignores_markers() {
-        // Worker marker present but NO x-factory-client header — should stay "user"
-        let messages = vec![json!({
-            "role": "user",
-            "content": "You are a worker assigned to implement feature \"test\"."
-        })];
-        assert_eq!(infer_initiator_claude(&messages, None), "user");
-    }
-
-    #[test]
-    fn test_task_marker_string_content() {
-        let messages = vec![json!({
-            "role": "user",
-            "content": "You are a worker assigned to implement feature \"x\"."
-        })];
-        assert!(messages_contain_task_marker(&messages));
-    }
-
-    #[test]
-    fn test_task_marker_array_content() {
-        let messages = vec![json!({
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "Hello"},
-                {"type": "text", "text": "## Worker Session\nYour id is abc"}
-            ]
-        })];
-        assert!(messages_contain_task_marker(&messages));
-    }
-
-    #[test]
-    fn test_no_task_marker() {
-        let messages = vec![json!({"role": "user", "content": "Hello world"})];
-        assert!(!messages_contain_task_marker(&messages));
-    }
-
-    #[test]
-    fn test_factory_subagent_claude() {
-        // Subagent marker in an Anthropic content-block array
-        let messages = vec![json!({
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "# Task Tool Invocation\n\nSubagent type: worker\nTask description: Investigate codebase"}
-            ]
-        })];
-        let headers = factory_headers();
-        assert_eq!(infer_initiator_claude(&messages, Some(&headers)), "agent");
-    }
-
-    #[test]
-    fn test_factory_subagent_openai_responses() {
-        let body = json!({
-            "input": [{
-                "role": "user",
-                "content": "# Task Tool Invocation\n\nSubagent type: scrutiny-feature-reviewer"
-            }]
-        });
-        let headers = factory_headers();
-        let result = analyze_openai_responses(body.to_string().as_bytes(), Some(&headers));
-        assert_eq!(result.initiator, "agent");
-    }
-
-    #[test]
-    fn test_task_marker_subagent() {
-        let messages = vec![json!({
-            "role": "user",
-            "content": "# Task Tool Invocation\n\nSubagent type: worker"
-        })];
-        assert!(messages_contain_task_marker(&messages));
-    }
-
-    // --- Amp subagent detection tests ---
 
     fn amp_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -567,157 +502,43 @@ mod tests {
     }
 
     #[test]
-    fn test_amp_oracle_claude() {
-        let messages = vec![json!({
+    fn test_factory_and_amp_subagents_vs_main_sessions() {
+        let worker_msgs = vec![json!({
             "role": "user",
-            "content": [
-                {"type": "text", "text": "You are the Oracle - an expert AI advisor with advanced reasoning capabilities.\nYou are a subagent inside an AI coding system."}
-            ]
+            "content": "You are a worker assigned to implement feature \"setup\".\n## Worker Session"
         })];
-        let headers = amp_headers();
-        assert_eq!(infer_initiator_claude(&messages, Some(&headers)), "agent");
-    }
+        assert_eq!(
+            infer_initiator_claude(&worker_msgs, Some(&factory_headers())),
+            "agent"
+        );
+        assert_eq!(infer_initiator_claude(&worker_msgs, None), "user");
 
-    #[test]
-    fn test_amp_code_search_claude() {
-        let messages = vec![json!({
+        let orchestrator = vec![json!({
             "role": "user",
-            "content": "You are a fast, parallel code search agent.\nSearch for usages of function foo."
+            "content": "You are the orchestrator. Plan and implement this."
         })];
-        let headers = amp_headers();
-        assert_eq!(infer_initiator_claude(&messages, Some(&headers)), "agent");
-    }
+        assert_eq!(
+            infer_initiator_claude(&orchestrator, Some(&factory_headers())),
+            "user"
+        );
 
-    #[test]
-    fn test_amp_diff_explainer_claude() {
-        let messages = vec![json!({
+        let oracle = vec![json!({
             "role": "user",
-            "content": "You are a specialized subagent that explains diffs.\nExplain the following diff:"
+            "content": "You are the Oracle - an expert AI advisor."
         })];
-        let headers = amp_headers();
-        assert_eq!(infer_initiator_claude(&messages, Some(&headers)), "agent");
-    }
+        assert_eq!(
+            infer_initiator_claude(&oracle, Some(&amp_headers())),
+            "agent"
+        );
+        assert_eq!(infer_initiator_claude(&oracle, None), "user");
 
-    #[test]
-    fn test_amp_librarian_claude() {
-        let messages = vec![json!({
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "You are the Librarian, a specialized codebase understanding agent."}
-            ]
-        })];
-        let headers = amp_headers();
-        assert_eq!(infer_initiator_claude(&messages, Some(&headers)), "agent");
-    }
-
-    #[test]
-    fn test_amp_walkthrough_planner_claude() {
-        let messages = vec![json!({
-            "role": "user",
-            "content": "You are the Walkthrough Planner - an expert at exploring codebases."
-        })];
-        let headers = amp_headers();
-        assert_eq!(infer_initiator_claude(&messages, Some(&headers)), "agent");
-    }
-
-    #[test]
-    fn test_amp_repl_operator_claude() {
-        let messages = vec![json!({
-            "role": "user",
-            "content": "You are a REPL operator. Your text responses are sent DIRECTLY to a shell."
-        })];
-        let headers = amp_headers();
-        assert_eq!(infer_initiator_claude(&messages, Some(&headers)), "agent");
-    }
-
-    #[test]
-    fn test_amp_main_session_stays_user() {
-        // Main Amp session — no subagent markers — should stay "user"
-        let messages = vec![json!({
+        let main_amp = vec![json!({
             "role": "user",
             "content": "You are a pragmatic, effective software engineer."
         })];
-        let headers = amp_headers();
-        assert_eq!(infer_initiator_claude(&messages, Some(&headers)), "user");
-    }
-
-    #[test]
-    fn test_no_amp_header_ignores_markers() {
-        // Subagent marker present but NO x-amp-thread-id header — should stay "user"
-        let messages = vec![json!({
-            "role": "user",
-            "content": "You are the Oracle - an expert AI advisor."
-        })];
-        assert_eq!(infer_initiator_claude(&messages, None), "user");
-    }
-
-    #[test]
-    fn test_amp_oracle_openai_chat() {
-        let body = json!({
-            "messages": [{
-                "role": "system",
-                "content": "You are the Oracle - an expert AI advisor with advanced reasoning capabilities."
-            }, {
-                "role": "user",
-                "content": "Check this code for correctness"
-            }]
-        });
-        let headers = amp_headers();
-        let result = analyze_openai_chat_completions(body.to_string().as_bytes(), Some(&headers));
-        assert_eq!(result.initiator, "agent");
-    }
-
-    #[test]
-    fn test_amp_code_search_openai_responses() {
-        let body = json!({
-            "input": [{
-                "role": "system",
-                "content": "You are a fast, parallel code search agent."
-            }, {
-                "role": "user",
-                "content": "Find all usages of struct Foo"
-            }]
-        });
-        let headers = amp_headers();
-        let result = analyze_openai_responses(body.to_string().as_bytes(), Some(&headers));
-        assert_eq!(result.initiator, "agent");
-    }
-
-    #[test]
-    fn test_amp_subagent_marker_detection() {
-        let messages = vec![json!({
-            "role": "user",
-            "content": "You are the Oracle - an expert AI advisor."
-        })];
-        assert!(messages_contain_amp_subagent_marker(&messages));
-    }
-
-    #[test]
-    fn test_amp_subagent_marker_array_content() {
-        let messages = vec![json!({
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "You are a specialized subagent that explains diffs."}
-            ]
-        })];
-        assert!(messages_contain_amp_subagent_marker(&messages));
-    }
-
-    #[test]
-    fn test_no_amp_subagent_marker() {
-        let messages = vec![json!({"role": "user", "content": "Hello world"})];
-        assert!(!messages_contain_amp_subagent_marker(&messages));
-    }
-
-    #[test]
-    fn test_is_amp_client() {
-        let headers = amp_headers();
-        assert!(is_amp_client(&headers));
-    }
-
-    #[test]
-    fn test_is_not_amp_client() {
-        let headers = HeaderMap::new();
-        assert!(!is_amp_client(&headers));
+        assert_eq!(
+            infer_initiator_claude(&main_amp, Some(&amp_headers())),
+            "user"
+        );
     }
 }

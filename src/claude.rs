@@ -176,6 +176,7 @@ pub async fn convert_openai_response(
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => "authentication_error",
             StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
             StatusCode::BAD_REQUEST => "invalid_request_error",
+            s if s.as_u16() == 529 => "overloaded_error",
             _ => "api_error",
         };
         return Ok(error_response(status, error_type, &message));
@@ -709,8 +710,8 @@ mod tests {
     }
 
     #[test]
-    fn analyze_claude_request_sets_agent_initiator() {
-        let body = json!({
+    fn analyze_claude_request_sets_agent_on_tool_result_and_user_on_human_followup() {
+        let human_followup = json!({
             "model": "claude-sonnet-4-20250514",
             "messages": [
                 {"role": "user", "content": "Hello"},
@@ -719,9 +720,69 @@ mod tests {
             ]
         });
 
-        let metadata = analyze_claude_request(body.to_string().as_bytes(), None).unwrap();
-        assert_eq!(metadata.initiator, "agent");
+        let metadata = analyze_claude_request(human_followup.to_string().as_bytes(), None).unwrap();
+        assert_eq!(metadata.initiator, "user");
         assert!(!metadata.is_vision);
+
+        let tool_followup = json!({
+            "model": "claude-sonnet-4-20250514",
+            "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "ls", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}
+            ]
+        });
+
+        let tool_meta = analyze_claude_request(tool_followup.to_string().as_bytes(), None).unwrap();
+        assert_eq!(tool_meta.initiator, "agent");
+    }
+
+    #[test]
+    fn native_claude_header_filter_and_body_sanitizer_work() {
+        let mut inbound = HeaderMap::new();
+        inbound.insert("x-api-key", "secret-proxy-key".parse().unwrap());
+        inbound.insert("authorization", "Bearer secret-proxy-key".parse().unwrap());
+        inbound.insert(
+            "anthropic-beta",
+            "prompt-caching-2024-07-31, context-1m-2025-08-07, mid-conversation-output-config-2026-07-01, message-threads-2026-08-12"
+                .parse()
+                .unwrap(),
+        );
+
+        let filtered = build_native_claude_upstream_headers(&inbound);
+        assert!(filtered.get("x-api-key").is_none());
+        assert!(filtered.get("authorization").is_none());
+        assert_eq!(filtered.get("anthropic-version").unwrap(), "2023-06-01");
+        assert_eq!(
+            filtered.get("anthropic-beta").unwrap(),
+            "prompt-caching-2024-07-31,mid-conversation-output-config-2026-07-01"
+        );
+
+        let raw_body = json!({
+            "model": "claude-opus-4.7",
+            "max_tokens": 256,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "citations": {"enabled": true},
+            "context_management": {"edits": []},
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": [
+                        {"type": "search_result", "title": "Doc", "source": "https://example.com", "content": [{"type": "text", "text": "snippet"}]},
+                        {"type": "text", "text": "extra note"}
+                    ]
+                }]
+            }]
+        });
+        let sanitized_bytes = sanitize_native_claude_body(raw_body.to_string().as_bytes()).unwrap();
+        let sanitized: Value = serde_json::from_slice(&sanitized_bytes).unwrap();
+        assert!(sanitized.get("stream_options").is_none());
+        assert!(sanitized.get("citations").is_none());
+        assert!(sanitized.get("context_management").is_none());
+        assert!(sanitized["messages"][0]["content"][0]["content"].is_string());
     }
 
     #[test]
@@ -1168,6 +1229,134 @@ pub fn merge_tool_result_blocks(body: &[u8]) -> Option<Vec<u8>> {
                 modified = true;
             } else {
                 blocks.push(block);
+            }
+        }
+    }
+
+    if modified {
+        serde_json::to_vec(&value).ok()
+    } else {
+        None
+    }
+}
+
+/// Anthropic beta capability flags supported by GitHub Copilot's native `/v1/messages` endpoint (`FR-004`).
+const COPILOT_ALLOWED_ANTHROPIC_BETAS: &[&str] = &[
+    "interleaved-thinking-2025-05-14",
+    "prompt-caching-2024-07-31",
+    "token-efficient-tools-2025-02-19",
+    "per-turn-control-2026-07-01",
+    "mid-conversation-output-config-2026-07-01",
+    "advanced-tool-use-2025-11-20",
+    "effort-2025-11-24",
+    "redact-thinking-2026-02-12",
+    "files-api-2025-04-14",
+];
+
+/// Build safe, allowlisted Anthropic protocol headers for native Copilot `/v1/messages` passthrough (`FR-004`).
+///
+/// Explicitly copies ONLY `anthropic-version` (defaulting to `2023-06-01`) and Copilot-supported
+/// `anthropic-beta` tokens—never forwarding inbound `authorization`, `x-api-key`, or `cookie`.
+pub fn build_native_claude_upstream_headers(inbound: &HeaderMap) -> reqwest::header::HeaderMap {
+    let mut out = reqwest::header::HeaderMap::new();
+
+    let version = inbound
+        .get("anthropic-version")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("2023-06-01");
+    if let Ok(val) = reqwest::header::HeaderValue::from_str(version) {
+        out.insert("anthropic-version", val);
+    }
+
+    let extra_allowed: Vec<String> = std::env::var("COPILOT_ALLOWED_ANTHROPIC_BETAS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut kept_betas: Vec<String> = Vec::new();
+    for val in inbound.get_all("anthropic-beta") {
+        let Ok(raw_str) = val.to_str() else {
+            continue;
+        };
+        for token in raw_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let allowed = COPILOT_ALLOWED_ANTHROPIC_BETAS.contains(&token)
+                || extra_allowed.iter().any(|ext| ext == token);
+            if allowed && !kept_betas.iter().any(|existing| existing == token) {
+                kept_betas.push(token.to_string());
+            }
+        }
+    }
+
+    if !kept_betas.is_empty()
+        && let Ok(joined) = reqwest::header::HeaderValue::from_str(&kept_betas.join(","))
+    {
+        out.insert("anthropic-beta", joined);
+    }
+
+    out
+}
+
+/// Sanitize a native Claude `/v1/messages` body before forwarding to Copilot (`FR-004`):
+/// 1. Strip gateway-injected `stream_options` and Copilot-rejected `citations` / `context_management`.
+/// 2. Merge mixed `tool_result` + `text` blocks in `user` messages.
+/// 3. Flatten mixed `search_result` + non-`search_result` arrays inside `tool_result.content`.
+pub fn sanitize_native_claude_body(body: &[u8]) -> Option<Vec<u8>> {
+    let merged = merge_tool_result_blocks(body);
+    let working = merged.as_deref().unwrap_or(body);
+
+    let mut value: Value = serde_json::from_slice(working).ok()?;
+    let obj = value.as_object_mut()?;
+    let mut modified = merged.is_some();
+
+    for rejected_key in ["stream_options", "citations", "context_management"] {
+        if obj.remove(rejected_key).is_some() {
+            modified = true;
+        }
+    }
+
+    if let Some(messages) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
+        for msg in messages.iter_mut() {
+            let Some(blocks) = msg.get_mut("content").and_then(|c| c.as_array_mut()) else {
+                continue;
+            };
+            for block in blocks.iter_mut() {
+                if block.get("type").and_then(|t| t.as_str()) != Some(CONTENT_TOOL_RESULT) {
+                    continue;
+                }
+                let Some(arr) = block.get("content").and_then(|c| c.as_array()) else {
+                    continue;
+                };
+                let has_search_result = arr
+                    .iter()
+                    .any(|item| item.get("type").and_then(|t| t.as_str()) == Some("search_result"));
+                let has_other = arr
+                    .iter()
+                    .any(|item| item.get("type").and_then(|t| t.as_str()) != Some("search_result"));
+                if has_search_result && has_other {
+                    let mut flattened = Vec::new();
+                    for item in arr {
+                        if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
+                            flattened.push(text.to_string());
+                        } else if let Some(inner) = item.get("content").and_then(|c| c.as_array()) {
+                            for sub in inner {
+                                if let Some(text) = sub.get("text").and_then(|t| t.as_str()) {
+                                    flattened.push(text.to_string());
+                                }
+                            }
+                        } else if let Ok(s) = serde_json::to_string(item) {
+                            flattened.push(s);
+                        }
+                    }
+                    block["content"] = Value::String(flattened.join("\n"));
+                    modified = true;
+                }
             }
         }
     }

@@ -1,12 +1,13 @@
 //! Shared LLM surface handlers reused by `/v1/*`, Amp, and Droid routes.
 
 use crate::claude::{
-    analyze_claude_request, convert_claude_request, convert_openai_response, error_from_proxy,
-    extract_anthropic_model, is_native_claude_model, merge_tool_result_blocks,
-    validate_anthropic_headers,
+    analyze_claude_request, build_native_claude_upstream_headers, convert_claude_request,
+    convert_openai_response, error_from_proxy, extract_anthropic_model, is_native_claude_model,
+    sanitize_native_claude_body,
 };
 use crate::error::Error;
 use crate::gemini::{convert_gemini_request, convert_openai_to_gemini_response};
+use crate::health_probe::{ProbeSurface, detect_health_probe, respond_to_health_probe};
 use crate::initiator::{
     RequestAnalysis, analyze_openai_chat_completions, analyze_openai_responses,
 };
@@ -42,6 +43,24 @@ pub async fn handle_openai_passthrough(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<Response, Error> {
+    if method == Method::POST {
+        let probe_surface = match api_path {
+            "chat/completions" => Some(ProbeSurface::OpenAiChat),
+            "responses" => Some(ProbeSurface::OpenAiResponses),
+            _ => None,
+        };
+        if let Some(surface) = probe_surface
+            && let Some(probe) = detect_health_probe(
+                surface,
+                headers,
+                &body,
+                state.security.intercept_litellm_probes,
+            )
+        {
+            return Ok(respond_to_health_probe(state, probe).await);
+        }
+    }
+
     let content_type = headers.get("content-type").and_then(|v| v.to_str().ok());
     let query = query.map(|q| format!("?{}", q)).unwrap_or_default();
     let analysis = analyze_openai_request(api_path, &method, &body, headers);
@@ -62,13 +81,11 @@ pub async fn handle_openai_passthrough(
 
 /// Model aliases: (substring_to_replace, replacement).
 /// Applied in order; first match wins.
-/// Add new entries here when Copilot removes or renames a model.
 const ANTHROPIC_MODEL_ALIASES: &[(&str, &str)] = &[
     ("claude-opus-4.6", "claude-opus-4.7"),
     ("claude-opus-4-6", "claude-opus-4-7"),
 ];
 
-/// Convert `budget_tokens` to a Copilot `output_config.effort` string.
 fn budget_tokens_to_effort(budget_tokens: u64) -> &'static str {
     if budget_tokens < 4_000 {
         "low"
@@ -122,11 +139,6 @@ fn choose_supported_effort(desired: &str, supported: Option<&[String]>) -> Strin
     supported[0].clone()
 }
 
-/// Rewrite an Anthropic request body:
-/// 1. Remap deprecated model aliases.
-/// 2. Convert `thinking.type: "enabled"` + `budget_tokens` to
-///    `thinking.type: "adaptive"` + `output_config.effort`, which is what
-///    Copilot's adaptive-thinking models (e.g. claude-opus-4.7) require.
 fn remap_anthropic_model(body: Bytes, supported_reasoning_efforts: Option<&[String]>) -> Bytes {
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return body;
@@ -160,45 +172,43 @@ fn remap_anthropic_model(body: Bytes, supported_reasoning_efforts: Option<&[Stri
 
     // 2. Thinking type conversion: "enabled" -> "adaptive" + output_config.effort.
     let mut thinking_changed = false;
-    if let Some(thinking) = obj.get_mut("thinking").and_then(|v| v.as_object_mut()) {
-        if thinking.get("type").and_then(|v| v.as_str()) == Some("enabled") {
-            let budget = thinking
-                .get("budget_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(10_000);
-            thinking.insert(
-                "type".to_string(),
-                serde_json::Value::String("adaptive".to_string()),
-            );
-            thinking.remove("budget_tokens");
-            let desired_effort = budget_tokens_to_effort(budget);
-            let effort = choose_supported_effort(desired_effort, supported_reasoning_efforts);
-            tracing::debug!(
-                target: "llm",
-                budget_tokens = budget,
-                desired_effort,
-                effort = %effort,
-                supported_reasoning_efforts = ?supported_reasoning_efforts,
-                "converting thinking.type enabled -> adaptive"
-            );
-            thinking_changed = true;
-            // Insert output_config.effort (merge with existing if present).
-            let effort_val = serde_json::json!({ "effort": effort.clone() });
-            obj.entry("output_config".to_string())
-                .and_modify(|v| {
-                    if let Some(cfg) = v.as_object_mut() {
-                        cfg.insert(
-                            "effort".to_string(),
-                            serde_json::Value::String(effort.clone()),
-                        );
-                    }
-                })
-                .or_insert(effort_val);
-        }
+    if let Some(thinking) = obj.get_mut("thinking").and_then(|v| v.as_object_mut())
+        && thinking.get("type").and_then(|v| v.as_str()) == Some("enabled")
+    {
+        let budget = thinking
+            .get("budget_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10_000);
+        thinking.insert(
+            "type".to_string(),
+            serde_json::Value::String("adaptive".to_string()),
+        );
+        thinking.remove("budget_tokens");
+        let desired_effort = budget_tokens_to_effort(budget);
+        let effort = choose_supported_effort(desired_effort, supported_reasoning_efforts);
+        tracing::debug!(
+            target: "llm",
+            budget_tokens = budget,
+            desired_effort,
+            effort = %effort,
+            supported_reasoning_efforts = ?supported_reasoning_efforts,
+            "converting thinking.type enabled -> adaptive"
+        );
+        thinking_changed = true;
+        let effort_val = serde_json::json!({ "effort": effort.clone() });
+        obj.entry("output_config".to_string())
+            .and_modify(|v| {
+                if let Some(cfg) = v.as_object_mut() {
+                    cfg.insert(
+                        "effort".to_string(),
+                        serde_json::Value::String(effort.clone()),
+                    );
+                }
+            })
+            .or_insert(effort_val);
     }
 
-    // 3. Clamp an existing output_config.effort too. Some clients already send
-    // adaptive thinking in Copilot's native shape.
+    // 3. Clamp an existing output_config.effort too.
     let mut output_config_changed = false;
     if let Some(output_config) = obj.get_mut("output_config").and_then(|v| v.as_object_mut())
         && let Some(current_effort) = output_config.get("effort").and_then(|v| v.as_str())
@@ -220,10 +230,10 @@ fn remap_anthropic_model(body: Bytes, supported_reasoning_efforts: Option<&[Stri
         }
     }
 
-    if model_changed || thinking_changed || output_config_changed {
-        if let Ok(bytes) = serde_json::to_vec(&value) {
-            return Bytes::from(bytes);
-        }
+    if (model_changed || thinking_changed || output_config_changed)
+        && let Ok(bytes) = serde_json::to_vec(&value)
+    {
+        return Bytes::from(bytes);
     }
     body
 }
@@ -292,7 +302,6 @@ pub async fn handle_anthropic_compat(
     query: Option<&str>,
     headers: &HeaderMap,
     body: Bytes,
-    validate_client_api_key: bool,
 ) -> Result<Response, Error> {
     let query = query.map(|q| format!("?{}", q)).unwrap_or_default();
     let content_type = headers.get("content-type").and_then(|v| v.to_str().ok());
@@ -308,15 +317,20 @@ pub async fn handle_anthropic_compat(
             if let Some(model) = extract_anthropic_model(&body)
                 && is_native_claude_model(&model)
             {
+                let claude_headers = build_native_claude_upstream_headers(headers);
+                let forwarded_body = sanitize_native_claude_body(&body)
+                    .map(Bytes::from)
+                    .unwrap_or(body);
                 let resp = match state
                     .proxy
-                    .forward(
+                    .forward_with_headers(
                         &format!("/v1/messages/count_tokens{query}"),
                         method,
-                        body,
+                        forwarded_body,
                         content_type,
                         None,
                         false,
+                        Some(&claude_headers),
                     )
                     .await
                 {
@@ -334,8 +348,13 @@ pub async fn handle_anthropic_compat(
                 )));
             }
 
-            if validate_client_api_key && let Some(resp) = validate_anthropic_headers(headers) {
-                return Ok(resp);
+            if let Some(probe) = detect_health_probe(
+                ProbeSurface::AnthropicMessages,
+                headers,
+                &body,
+                state.security.intercept_litellm_probes,
+            ) {
+                return Ok(respond_to_health_probe(state, probe).await);
             }
 
             let body = remap_anthropic_model_for_copilot(state, body).await;
@@ -344,18 +363,20 @@ pub async fn handle_anthropic_compat(
                 Err(err) => return Ok(error_from_proxy(err)),
             };
             if is_native_claude_model(&metadata.model) {
-                let forwarded_body = merge_tool_result_blocks(&body)
+                let claude_headers = build_native_claude_upstream_headers(headers);
+                let forwarded_body = sanitize_native_claude_body(&body)
                     .map(Bytes::from)
                     .unwrap_or(body);
                 let resp = match state
                     .proxy
-                    .forward(
+                    .forward_with_headers(
                         &format!("/v1/messages{}", query),
                         method,
                         forwarded_body,
                         content_type,
                         Some(&metadata.initiator),
                         metadata.is_vision,
+                        Some(&claude_headers),
                     )
                     .await
                 {
@@ -394,7 +415,9 @@ pub async fn handle_anthropic_compat(
                 state,
                 method,
                 api_path,
-                Some(query.trim_start_matches('?')),
+                query
+                    .strip_prefix('?')
+                    .filter(|s| !s.is_empty()),
                 headers,
                 body,
             )

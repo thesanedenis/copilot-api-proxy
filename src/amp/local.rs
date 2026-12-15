@@ -142,6 +142,10 @@ pub struct LocalAmpState {
     http: reqwest::Client,
     /// Pluggable web search / page-extract backend
     web: Box<dyn WebBackend>,
+    /// Security policy (decompression ceiling + opt-in dedicated GitHub helper token)
+    security: Arc<crate::security::SecurityPolicyConfig>,
+    /// Base URL for GitHub REST helper calls (`https://api.github.com` by default)
+    github_api_base: String,
 }
 
 impl LocalAmpState {
@@ -149,10 +153,34 @@ impl LocalAmpState {
         search_provider: SearchProvider,
         proxy: Arc<ProxyClient>,
         search_model: Option<String>,
+        security: Arc<crate::security::SecurityPolicyConfig>,
     ) -> Self {
-        let threads_dir = amp_threads_dir();
+        let github_api_base = std::env::var("AMP_GITHUB_API_URL")
+            .ok()
+            .map(|u| u.trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| "https://api.github.com".to_string());
+        Self::with_config(
+            amp_threads_dir(),
+            github_api_base,
+            search_provider,
+            proxy,
+            search_model,
+            security,
+        )
+    }
+
+    pub fn with_config(
+        threads_dir: PathBuf,
+        github_api_base: String,
+        search_provider: SearchProvider,
+        proxy: Arc<ProxyClient>,
+        search_model: Option<String>,
+        security: Arc<crate::security::SecurityPolicyConfig>,
+    ) -> Self {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("Failed to create HTTP client for local amp");
         let web =
@@ -166,6 +194,8 @@ impl LocalAmpState {
             ),
             http,
             web,
+            security,
+            github_api_base: github_api_base.trim_end_matches('/').to_string(),
         }
     }
 
@@ -288,9 +318,12 @@ async fn read_thread_index_entry(path: &Path) -> Option<IndexedThread> {
 
 fn amp_threads_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("AMP_THREADS_DIR") {
-        return PathBuf::from(dir);
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
     }
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let home = crate::config::optional_home_dir().unwrap_or_else(|| std::env::temp_dir());
     home.join(".local")
         .join("share")
         .join("amp")
@@ -298,7 +331,7 @@ fn amp_threads_dir() -> PathBuf {
 }
 
 fn amp_data_dir() -> PathBuf {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let home = crate::config::optional_home_dir().unwrap_or_else(|| std::env::temp_dir());
     home.join(".local").join("share").join("amp")
 }
 
@@ -361,7 +394,7 @@ pub async fn handle_local_api(
 
     // Direct internal endpoints used by newer Amp clients.
     if path == "internal/github-auth-status" {
-        return handle_direct_github_auth_status().await;
+        return handle_direct_github_auth_status(state).await;
     }
     if path == "internal/bitbucket-instance-url" {
         return Ok(Json(serde_json::json!({"instanceUrl": null})).into_response());
@@ -548,7 +581,9 @@ async fn handle_thread_markdown(
         .map(|q| q.contains("truncate_tool_results=1"))
         .unwrap_or(false);
 
-    let path = state.threads_dir.join(format!("{}.json", id));
+    let Ok(path) = crate::config::resolve_confined_json_path(&state.threads_dir, id) else {
+        return Ok((StatusCode::BAD_REQUEST, "Invalid thread identifier").into_response());
+    };
     let data = match tokio::fs::read(&path).await {
         Ok(d) => d,
         Err(_) => {
@@ -819,7 +854,7 @@ async fn handle_internal_rpc(
         }
         "github-auth-status" => Ok(Json(serde_json::json!({
             "ok": true,
-            "result": { "authenticated": github_token().is_some() }
+            "result": { "authenticated": state.security.amp_github_token.is_some() }
         }))
         .into_response()),
         "userDisplayBalanceInfo" => Ok(Json(serde_json::json!({
@@ -853,9 +888,9 @@ async fn handle_internal_rpc(
 
         // ── Thread sharing & labels ─────────────────────────────────
         "shareThread" | "shareThreadWithOperator" => handle_share_thread().await,
-        "getThreadLabels" => handle_get_thread_labels(body).await,
-        "setThreadLabels" => handle_set_thread_labels(body).await,
-        "addThreadLabels" => handle_add_thread_labels(body).await,
+        "getThreadLabels" => handle_get_thread_labels(state, body).await,
+        "setThreadLabels" => handle_set_thread_labels(state, body).await,
+        "addThreadLabels" => handle_add_thread_labels(state, body).await,
         "getUserLabels" => Ok(Json(serde_json::json!({
             "ok": true,
             "result": []
@@ -942,18 +977,51 @@ fn ok_null() -> Result<Response, crate::Error> {
     Ok(Json(serde_json::json!({"ok": true, "result": null})).into_response())
 }
 
-fn github_token() -> Option<String> {
-    crate::config::load_github_token()
-        .ok()
-        .map(|token| token.trim().to_string())
-        .filter(|token| !token.is_empty())
-}
-
-async fn handle_direct_github_auth_status() -> Result<Response, crate::Error> {
+async fn handle_direct_github_auth_status(
+    state: &Arc<LocalAmpState>,
+) -> Result<Response, crate::Error> {
     Ok(Json(serde_json::json!({
-        "authenticated": github_token().is_some()
+        "authenticated": state.security.amp_github_token.is_some()
     }))
     .into_response())
+}
+
+/// Strictly allowlist read-only GitHub repository and search paths (`FR-007`).
+///
+/// Explicitly blocks `copilot_internal/*`, `user*`, `orgs/*`, `graphql`, `authorizations*`,
+/// percent-encoded traversal sequences, backslashes, and empty/dot segments.
+fn is_allowed_github_helper_path(github_path: &str) -> bool {
+    if github_path.is_empty()
+        || github_path.contains('%')
+        || github_path.contains('\\')
+        || github_path.contains('@')
+        || github_path.contains("..")
+        || github_path.contains("//")
+        || github_path.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return false;
+    }
+
+    let segments: Vec<&str> = github_path.split('/').collect();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        return false;
+    }
+
+    let valid_ident = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+
+    match segments.as_slice() {
+        ["repos", owner, repo, ..] => valid_ident(owner) && valid_ident(repo),
+        ["search", kind] => matches!(*kind, "code" | "issues" | "repositories" | "commits"),
+        _ => false,
+    }
 }
 
 async fn handle_github_proxy(
@@ -962,30 +1030,40 @@ async fn handle_github_proxy(
     github_path: &str,
     query: Option<&str>,
     headers: &HeaderMap,
-    body: &Bytes,
+    _body: &Bytes,
 ) -> Result<Response, crate::Error> {
-    let Some(token) = github_token() else {
+    let Some(token) = state.security.amp_github_token.as_deref() else {
         return Ok((
-            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
             Json(serde_json::json!({
-                "message": "GitHub token not configured"
+                "message": "Local GitHub helper bridge is disabled (set AMP_GITHUB_TOKEN to enable read-only repository lookups)"
             })),
         )
             .into_response());
     };
 
-    let github_path = github_path.trim_start_matches('/');
-    if github_path.is_empty() {
+    if !matches!(*method, Method::GET | Method::HEAD) {
         return Ok((
-            StatusCode::BAD_REQUEST,
+            StatusCode::FORBIDDEN,
             Json(serde_json::json!({
-                "message": "missing GitHub API path"
+                "message": "Only read-only GET and HEAD requests are permitted on the local GitHub helper bridge"
             })),
         )
             .into_response());
     }
 
-    let mut url = format!("https://api.github.com/{github_path}");
+    let github_path = github_path.trim_start_matches('/');
+    if !is_allowed_github_helper_path(github_path) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "message": "Requested GitHub API path is not on the read-only repository/search allowlist"
+            })),
+        )
+            .into_response());
+    }
+
+    let mut url = format!("{}/{github_path}", state.github_api_base);
     if let Some(query) = query
         && !query.is_empty()
     {
@@ -999,21 +1077,16 @@ async fn handle_github_proxy(
         .header(header::USER_AGENT, "copilot-api-proxy")
         .header(header::ACCEPT, "application/vnd.github+json")
         .header("x-github-api-version", "2022-11-28")
-        .header(header::AUTHORIZATION, format!("token {token}"));
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
 
     for name in [
         header::ACCEPT,
-        header::CONTENT_TYPE,
         header::IF_NONE_MATCH,
         header::IF_MODIFIED_SINCE,
     ] {
         if let Some(value) = headers.get(&name) {
             req = req.header(name, value);
         }
-    }
-
-    if !body.is_empty() {
-        req = req.body(body.clone());
     }
 
     let resp = req.send().await?;
@@ -1046,7 +1119,19 @@ async fn handle_get_thread(
         .into_response());
     };
 
-    let path = state.threads_dir.join(format!("{}.json", id));
+    let path = match crate::config::resolve_confined_json_path(&state.threads_dir, &id) {
+        Ok(p) => p,
+        Err(err) => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": { "code": "invalid-request", "message": err.to_string() }
+                })),
+            )
+                .into_response());
+        }
+    };
     match tokio::fs::read(&path).await {
         Ok(data) => {
             // Amp expects: result.thread.data
@@ -1068,6 +1153,18 @@ async fn handle_get_thread(
 
 async fn handle_get_thread_link_info(body: &Bytes) -> Result<Response, crate::Error> {
     let thread_id = extract_thread_id(body);
+    if let Some(ref id) = thread_id
+        && crate::config::SafeStorageIdentifier::parse(id).is_err()
+    {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": { "code": "invalid-request", "message": "invalid thread id" }
+            })),
+        )
+            .into_response());
+    }
     Ok(Json(serde_json::json!({
         "ok": true,
         "result": {
@@ -1117,9 +1214,22 @@ async fn handle_list_threads(
 // Helpers: decompress body if gzip Content-Encoding is present
 // ---------------------------------------------------------------------------
 
+enum DecompressError {
+    TooLarge(usize),
+    Invalid(String),
+}
+
 /// Amp CLI gzip-compresses request bodies larger than ~25 KB.
-/// This helper transparently decompresses when `Content-Encoding: gzip` is set.
-fn maybe_decompress(headers: &HeaderMap, body: &Bytes) -> Result<Vec<u8>, String> {
+/// Enforces a hard upper bound of `max_body_bytes` via `Read::take` (`FR-013`).
+fn maybe_decompress(
+    headers: &HeaderMap,
+    body: &Bytes,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, DecompressError> {
+    if body.len() > max_body_bytes {
+        return Err(DecompressError::TooLarge(max_body_bytes));
+    }
+
     let is_gzip = headers
         .get("content-encoding")
         .and_then(|v| v.to_str().ok())
@@ -1132,21 +1242,41 @@ fn maybe_decompress(headers: &HeaderMap, body: &Bytes) -> Result<Vec<u8>, String
 
     use flate2::read::GzDecoder;
     use std::io::Read;
-    let mut decoder = GzDecoder::new(&body[..]);
+    let decoder = GzDecoder::new(&body[..]);
+    let limit = (max_body_bytes as u64).saturating_add(1);
+    let mut bounded = decoder.take(limit);
     let mut decompressed = Vec::new();
-    decoder
+    bounded
         .read_to_end(&mut decompressed)
-        .map_err(|e| format!("gzip decompression failed: {}", e))?;
+        .map_err(|e| DecompressError::Invalid(format!("gzip decompression failed: {e}")))?;
+    if decompressed.len() > max_body_bytes {
+        return Err(DecompressError::TooLarge(max_body_bytes));
+    }
     Ok(decompressed)
 }
 
-fn parse_rpc_body(headers: &HeaderMap, body: &Bytes) -> Result<serde_json::Value, Response> {
-    let raw = maybe_decompress(headers, body).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok": false, "error": {"code": "invalid-request", "message": e}})),
+fn parse_rpc_body(
+    headers: &HeaderMap,
+    body: &Bytes,
+    max_body_bytes: usize,
+) -> Result<serde_json::Value, Response> {
+    let raw = maybe_decompress(headers, body, max_body_bytes).map_err(|err| match err {
+        DecompressError::TooLarge(max_bytes) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": {
+                    "code": "payload-too-large",
+                    "message": format!("decompressed payload exceeds maximum allowed size of {} bytes", max_bytes)
+                }
+            })),
         )
-            .into_response()
+            .into_response(),
+        DecompressError::Invalid(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": {"code": "invalid-request", "message": msg}})),
+        )
+            .into_response(),
     })?;
     serde_json::from_slice(&raw).map_err(|e| {
         (
@@ -1166,7 +1296,7 @@ async fn handle_upload_thread(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Result<Response, crate::Error> {
-    let parsed = match parse_rpc_body(headers, body) {
+    let parsed = match parse_rpc_body(headers, body, state.security.max_body_bytes) {
         Ok(v) => v,
         Err(r) => return Ok(r),
     };
@@ -1194,6 +1324,16 @@ async fn handle_upload_thread(
         )
             .into_response());
     }
+    let path = match crate::config::resolve_confined_json_path(&state.threads_dir, thread_id) {
+        Ok(p) => p,
+        Err(err) => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"ok": false, "error": {"code": "invalid-request", "message": err.to_string()}})),
+            )
+                .into_response());
+        }
+    };
 
     // Skip persisting threads with no messages (empty stubs)
     let has_messages = thread_value
@@ -1216,7 +1356,6 @@ async fn handle_upload_thread(
             .into_response());
     }
 
-    let path = state.threads_dir.join(format!("{}.json", thread_id));
     let data = serde_json::to_vec(thread_value).unwrap_or_default();
     if let Err(e) = tokio::fs::write(&path, &data).await {
         tracing::error!(thread_id = %thread_id, error = %e, "Failed to write thread file");
@@ -1244,7 +1383,7 @@ async fn handle_set_thread_meta(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Result<Response, crate::Error> {
-    let parsed = match parse_rpc_body(headers, body) {
+    let parsed = match parse_rpc_body(headers, body, state.security.max_body_bytes) {
         Ok(v) => v,
         Err(r) => return Ok(r),
     };
@@ -1258,6 +1397,16 @@ async fn handle_set_thread_meta(
         )
             .into_response());
     }
+    let path = match crate::config::resolve_confined_json_path(&state.threads_dir, thread_id) {
+        Ok(p) => p,
+        Err(err) => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"ok": false, "error": {"code": "invalid-request", "message": err.to_string()}})),
+            )
+                .into_response());
+        }
+    };
 
     let new_meta = match params.get("meta") {
         Some(m) if m.is_object() => m,
@@ -1267,7 +1416,6 @@ async fn handle_set_thread_meta(
         }
     };
 
-    let path = state.threads_dir.join(format!("{}.json", thread_id));
     let data = match tokio::fs::read(&path).await {
         Ok(d) => d,
         Err(_) => {
@@ -1327,7 +1475,7 @@ async fn handle_archive_thread(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Result<Response, crate::Error> {
-    let parsed = match parse_rpc_body(headers, body) {
+    let parsed = match parse_rpc_body(headers, body, state.security.max_body_bytes) {
         Ok(v) => v,
         Err(r) => return Ok(r),
     };
@@ -1341,12 +1489,21 @@ async fn handle_archive_thread(
         )
             .into_response());
     }
+    let path = match crate::config::resolve_confined_json_path(&state.threads_dir, thread_id) {
+        Ok(p) => p,
+        Err(err) => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"ok": false, "error": {"code": "invalid-request", "message": err.to_string()}})),
+            )
+                .into_response());
+        }
+    };
     let archived = params
         .get("archived")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let path = state.threads_dir.join(format!("{}.json", thread_id));
     let data = match tokio::fs::read(&path).await {
         Ok(d) => d,
         Err(_) => {
@@ -1400,7 +1557,7 @@ async fn handle_delete_thread(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Result<Response, crate::Error> {
-    let parsed = match parse_rpc_body(headers, body) {
+    let parsed = match parse_rpc_body(headers, body, state.security.max_body_bytes) {
         Ok(v) => v,
         Err(r) => return Ok(r),
     };
@@ -1414,8 +1571,17 @@ async fn handle_delete_thread(
         )
             .into_response());
     }
+    let path = match crate::config::resolve_confined_json_path(&state.threads_dir, thread_id) {
+        Ok(p) => p,
+        Err(err) => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"ok": false, "error": {"code": "invalid-request", "message": err.to_string()}})),
+            )
+                .into_response());
+        }
+    };
 
-    let path = state.threads_dir.join(format!("{}.json", thread_id));
     match tokio::fs::remove_file(&path).await {
         Ok(()) => {
             tracing::debug!(thread_id = %thread_id, "Deleted thread from disk");
@@ -1435,17 +1601,14 @@ async fn handle_delete_thread(
     }
 
     // Also clean up labels for this thread
-    let labels_path = amp_data_dir().join("labels.json");
-    if let Ok(data) = tokio::fs::read(&labels_path).await {
-        if let Ok(mut all) = serde_json::from_slice::<serde_json::Value>(&data) {
-            if let Some(obj) = all.as_object_mut() {
-                if obj.remove(thread_id).is_some() {
-                    if let Ok(updated) = serde_json::to_vec_pretty(&all) {
-                        let _ = tokio::fs::write(&labels_path, updated).await;
-                    }
-                }
-            }
-        }
+    let labels_path = labels_file_path(state);
+    if let Ok(data) = tokio::fs::read(&labels_path).await
+        && let Ok(mut all) = serde_json::from_slice::<serde_json::Value>(&data)
+        && let Some(obj) = all.as_object_mut()
+        && obj.remove(thread_id).is_some()
+        && let Ok(updated) = serde_json::to_vec_pretty(&all)
+    {
+        let _ = tokio::fs::write(&labels_path, updated).await;
     }
 
     *state.last_indexed.write().await =
@@ -1455,7 +1618,10 @@ async fn handle_delete_thread(
 }
 
 /// Handle `addThreadLabels` — append labels to existing set.
-async fn handle_add_thread_labels(body: &Bytes) -> Result<Response, crate::Error> {
+async fn handle_add_thread_labels(
+    state: &Arc<LocalAmpState>,
+    body: &Bytes,
+) -> Result<Response, crate::Error> {
     if body.is_empty() {
         return ok_null();
     }
@@ -1482,8 +1648,15 @@ async fn handle_add_thread_labels(body: &Bytes) -> Result<Response, crate::Error
         .unwrap_or((None, vec![]));
 
     if let Some(ref id) = thread_id {
+        if let Err(err) = crate::config::SafeStorageIdentifier::parse(id) {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"ok": false, "error": {"code": "invalid-request", "message": err.to_string()}})),
+            )
+                .into_response());
+        }
         // Read existing labels, merge, write back
-        let existing = read_local_labels(id).await;
+        let existing = read_local_labels(state, id).await;
         let mut all: Vec<String> = existing
             .iter()
             .filter_map(|l| l.get("name").and_then(|n| n.as_str()).map(String::from))
@@ -1493,7 +1666,7 @@ async fn handle_add_thread_labels(body: &Bytes) -> Result<Response, crate::Error
                 all.push(label.clone());
             }
         }
-        write_local_labels(id, &all).await;
+        write_local_labels(state, id, &all).await;
     }
     ok_null()
 }
@@ -1616,8 +1789,10 @@ async fn handle_web_search(
     }
 }
 
-async fn handle_get_thread_labels(body: &Bytes) -> Result<Response, crate::Error> {
-    // Parse the thread ID from the request
+async fn handle_get_thread_labels(
+    state: &Arc<LocalAmpState>,
+    body: &Bytes,
+) -> Result<Response, crate::Error> {
     let thread_id = if !body.is_empty() {
         serde_json::from_slice::<serde_json::Value>(body)
             .ok()
@@ -1630,9 +1805,15 @@ async fn handle_get_thread_labels(body: &Bytes) -> Result<Response, crate::Error
         None
     };
 
-    // Read labels from local file if it exists
     let labels = if let Some(ref id) = thread_id {
-        read_local_labels(id).await
+        if let Err(err) = crate::config::SafeStorageIdentifier::parse(id) {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"ok": false, "error": {"code": "invalid-request", "message": err.to_string()}})),
+            )
+                .into_response());
+        }
+        read_local_labels(state, id).await
     } else {
         vec![]
     };
@@ -1644,7 +1825,10 @@ async fn handle_get_thread_labels(body: &Bytes) -> Result<Response, crate::Error
     .into_response())
 }
 
-async fn handle_set_thread_labels(body: &Bytes) -> Result<Response, crate::Error> {
+async fn handle_set_thread_labels(
+    state: &Arc<LocalAmpState>,
+    body: &Bytes,
+) -> Result<Response, crate::Error> {
     if body.is_empty() {
         return Ok(Json(serde_json::json!({
             "ok": true,
@@ -1676,7 +1860,14 @@ async fn handle_set_thread_labels(body: &Bytes) -> Result<Response, crate::Error
         .unwrap_or((None, vec![]));
 
     if let Some(ref id) = thread_id {
-        write_local_labels(id, &labels).await;
+        if let Err(err) = crate::config::SafeStorageIdentifier::parse(id) {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"ok": false, "error": {"code": "invalid-request", "message": err.to_string()}})),
+            )
+                .into_response());
+        }
+        write_local_labels(state, id, &labels).await;
     }
 
     Ok(Json(serde_json::json!({
@@ -1686,9 +1877,17 @@ async fn handle_set_thread_labels(body: &Bytes) -> Result<Response, crate::Error
     .into_response())
 }
 
-/// Labels are stored in a simple JSON file next to the threads
-async fn read_local_labels(thread_id: &str) -> Vec<serde_json::Value> {
-    let path = amp_data_dir().join("labels.json");
+fn labels_file_path(state: &LocalAmpState) -> PathBuf {
+    state
+        .threads_dir
+        .parent()
+        .unwrap_or(&state.threads_dir)
+        .join("labels.json")
+}
+
+/// Labels are stored in a simple JSON file next to the threads directory.
+async fn read_local_labels(state: &LocalAmpState, thread_id: &str) -> Vec<serde_json::Value> {
+    let path = labels_file_path(state);
     if let Ok(data) = tokio::fs::read(&path).await
         && let Ok(all) = serde_json::from_slice::<serde_json::Value>(&data)
         && let Some(labels) = all.get(thread_id).and_then(|l| l.as_array())
@@ -1701,8 +1900,8 @@ async fn read_local_labels(thread_id: &str) -> Vec<serde_json::Value> {
     vec![]
 }
 
-async fn write_local_labels(thread_id: &str, labels: &[String]) {
-    let path = amp_data_dir().join("labels.json");
+async fn write_local_labels(state: &LocalAmpState, thread_id: &str, labels: &[String]) {
+    let path = labels_file_path(state);
     let mut all: serde_json::Value = if let Ok(data) = tokio::fs::read(&path).await {
         serde_json::from_slice(&data).unwrap_or(serde_json::json!({}))
     } else {
@@ -1717,6 +1916,9 @@ async fn write_local_labels(thread_id: &str, labels: &[String]) {
         obj.insert(thread_id.to_string(), serde_json::Value::Array(arr));
     }
 
+    if let Some(parent) = path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
     if let Ok(data) = serde_json::to_vec_pretty(&all) {
         let _ = tokio::fs::write(&path, data).await;
     }

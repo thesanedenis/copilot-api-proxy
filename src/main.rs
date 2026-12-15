@@ -2,7 +2,12 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use copilot_api_proxy::{auth, config, server, web_backend::SearchProvider};
+use copilot_api_proxy::{
+    auth, config,
+    security::{SecurityCliOptions, SecurityPolicyConfig},
+    server,
+    web_backend::SearchProvider,
+};
 use service_manager::{
     RestartPolicy, ServiceInstallCtx, ServiceLabel, ServiceLevel, ServiceManager,
     ServiceUninstallCtx,
@@ -30,22 +35,35 @@ enum Commands {
         port: u16,
         #[arg(long, default_value = "info")]
         log_level: String,
-        /// Handle Amp management APIs locally instead of proxying to ampcode.com.
-        /// Serves thread search, markdown export, telemetry, etc. from
-        /// local ~/.local/share/amp/threads/ data.
+        /// Shared access secret enforced uniformly across all functional routes.
+        /// Required when binding to non-loopback interfaces unless --allow-unauthenticated-network is passed.
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Maximum request body and decompressed gzip payload size in MiB (default: 32).
+        #[arg(long)]
+        max_body_mb: Option<usize>,
+        /// Handle Amp management APIs locally instead of blocking or proxying to ampcode.com.
         #[arg(long)]
         amp_local: bool,
-        /// Handle Droid control-plane APIs locally instead of proxying to Factory.
-        /// LLM calls are still handled locally in both modes.
+        /// Handle Droid control-plane APIs locally instead of blocking or proxying to Factory.
         #[arg(long)]
         droid_local: bool,
-        /// Search backend for web search and page extraction in --amp-local mode.
-        /// Requires --amp-local. Some backends need env vars for API keys.
+        /// Explicitly allow forwarding unmatched Amp management routes to ampcode.com.
+        #[arg(long)]
+        enable_amp_cloud: bool,
+        /// Explicitly allow forwarding non-LLM Droid control-plane routes to api.factory.ai.
+        #[arg(long)]
+        enable_droid_cloud: bool,
+        /// Explicitly allow binding to non-loopback interfaces (e.g. 0.0.0.0) without an access secret.
+        #[arg(long)]
+        allow_unauthenticated_network: bool,
+        /// Disable implicit signature-based local interception of LiteLLM v1.110.4 health probes.
+        #[arg(long)]
+        disable_litellm_probe_intercept: bool,
+        /// Search backend for web search and page extraction in --amp-local / --droid-local mode.
         #[arg(long, default_value = "jina", value_parser = clap::value_parser!(SearchProvider))]
         search_provider: SearchProvider,
         /// Model to use for --search-provider=model.
-        /// Must support the Responses API with web_search tool
-        /// (gpt-5-mini, gpt-5.1, gpt-5.2, gpt-5.4, gpt-5.4-mini).
         #[arg(long, default_value = "gpt-5-mini")]
         search_model: String,
     },
@@ -79,11 +97,26 @@ async fn main() -> Result<()> {
             host,
             port,
             log_level,
+            api_key,
+            max_body_mb,
             amp_local,
             droid_local,
+            enable_amp_cloud,
+            enable_droid_cloud,
+            allow_unauthenticated_network,
+            disable_litellm_probe_intercept,
             search_provider,
             search_model,
         } => {
+            let sec_opts = SecurityCliOptions {
+                host: host.clone(),
+                api_key,
+                max_body_mb,
+                enable_amp_cloud,
+                enable_droid_cloud,
+                allow_unauthenticated_network,
+                disable_litellm_probe_intercept,
+            };
             run_server(
                 &host,
                 port,
@@ -92,6 +125,7 @@ async fn main() -> Result<()> {
                 droid_local,
                 search_provider,
                 search_model,
+                sec_opts,
             )
             .await
         }
@@ -105,11 +139,10 @@ async fn main() -> Result<()> {
 async fn run_auth() -> Result<()> {
     init_tracing("copilot_api_proxy=debug");
 
-    config::ensure_token_dir()?;
+    let token_path = config::token_path()?;
+    config::ensure_token_dir_for(&token_path)?;
 
     let github_token = auth::run_device_flow().await?;
-
-    let token_path = config::token_path();
     config::write_token(&token_path, &github_token)?;
 
     println!("\nAuthentication successful!");
@@ -118,6 +151,7 @@ async fn run_auth() -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_server(
     host: &str,
     port: u16,
@@ -126,16 +160,20 @@ async fn run_server(
     droid_local: bool,
     search_provider: SearchProvider,
     search_model: String,
+    sec_opts: SecurityCliOptions,
 ) -> Result<()> {
     let filter = format!("copilot_api_proxy={},tower_http={}", log_level, log_level);
     init_tracing(&filter);
+
+    let security = SecurityPolicyConfig::from_cli_and_env(&sec_opts)?;
 
     let model_opt = if matches!(search_provider, SearchProvider::Model) {
         Some(search_model)
     } else {
         None
     };
-    let state = server::AppState::new(amp_local, droid_local, search_provider, model_opt).await?;
+    let state =
+        server::AppState::new(amp_local, droid_local, search_provider, model_opt, security).await?;
     let app = server::create_router(state);
 
     if amp_local {

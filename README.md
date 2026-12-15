@@ -21,19 +21,17 @@ A reverse proxy for GitHub Copilot that exposes OpenAI-compatible `/v1/*` routes
 
 ## Features
 
-- OpenAI-compatible passthrough on `/v1/*`
-- Anthropic-compatible `/v1/messages` and `/v1/messages/count_tokens` with native Claude model passthrough
-- Amp provider routes for OpenAI, Anthropic, and Gemini clients
-- Droid LLM routes for OpenAI Responses, Anthropic Messages, and Gemini generateContent-compatible requests
-- Amp management proxy by default for `/api/*` and RSS routes, plus browser redirects for `/threads*`, `/auth*`, `/docs*`, and `/settings*`
-- Factory control-plane proxy by default for Droid `/api/cli/*`, `/api/organization/*`, `/api/sessions/*`, and telemetry routes
-- Optional `--amp-local` mode for local `/api/threads/*`, `/api/internal`, telemetry, labels, and user info endpoints, with strict fallback blocking for unsupported Amp routes
-- Optional `--droid-local` mode for local Droid control-plane stubs, session listing, session writes, and telemetry endpoints, with strict fallback blocking for unsupported Droid routes
-- Pluggable web search backends for Amp local mode: `jina`, `tavily`, `brave`, `searxng`, `model`, or `none`
-- Streaming, tool/function calling, and vision support
-- Sticky `X-Initiator` inference for multi-turn requests
-- GitHub OAuth device flow authentication
-- Background Copilot token refresh
+- OpenAI-compatible passthrough on `/v1/*` (plus `/v1/v1/*` and root aliases `/chat/completions`, `/responses`, `/embeddings`, `/models`, `/messages` for LiteLLM `api_base` flexibility)
+- Anthropic-compatible `/v1/messages` and `/v1/messages/count_tokens` with native Claude model passthrough, allowlisted `anthropic-beta` forwarding, `stream_options` stripping, and `529 overloaded_error` passthrough
+- First-class multi-protocol backend support for **LiteLLM `v1.110.4`** (including zero-quota local interception of synthetic LiteLLM `/health` probes)
+- Container & Kubernetes ready: unauthenticated `/healthz` and `/readyz` probes, mandatory API-key enforcement on non-loopback binds (`0.0.0.0`), secret-file mounts, sanitized `/v1/usage`, and stateless operation on read-only filesystems without `HOME`
+- Local security hardening: Cross-Origin (`Origin`) and loopback DNS-Rebinding (`Host`) blocking, sandboxed thread/session storage IDs, bounded gzip decompression (`32 MiB` default), and opt-in external cloud forwarding (`--enable-amp-cloud`, `--enable-droid-cloud`)
+- Amp provider routes for OpenAI, Anthropic, and Gemini clients, plus optional `--amp-local` mode
+- Droid LLM routes for OpenAI Responses, Anthropic Messages, and Gemini generateContent-compatible requests, plus optional `--droid-local` mode
+- Pluggable web search backends for local modes: `jina`, `tavily`, `brave`, `searxng`, `model`, or `none`
+- Streaming, tool/function calling, `1M` extended-context catalog (`x-github-api-version: 2026-08-01`), and vision support
+- Strict per-turn `X-Initiator` classification across Chat, Responses (including role-less tool items), Anthropic, and Gemini requests
+- GitHub OAuth device flow authentication with atomic `0600` credential persistence and automatic recovery from mid-session `401` and revoked-token `403` responses
 - User-level service install via `service-manager`
 
 ## Requirements
@@ -200,32 +198,48 @@ copilot-api-proxy service uninstall
 
 ## Configuration
 
-### Token Storage
+### Token Storage & Credential Precedence
 
-- Token path: `~/.local/share/copilot-api-proxy/github_token`
+- Default token path: `~/.local/share/copilot-api-proxy/github_token` (`COPILOT_TOKEN_PATH` override)
 - Directory permissions: `0700`
-- File permissions: `0600`
-- Load order: `GITHUB_TOKEN` env var, then the token file
+- File permissions: `0600` (written atomically via temporary file + `sync_all` + rename)
+- Credential load precedence:
+  1. `COPILOT_GITHUB_TOKEN` env var
+  2. `COPILOT_GITHUB_TOKEN_FILE` mounted secret file (ideal for Kubernetes `Secret` volumes)
+  3. Saved device-flow token file
+  4. `GITHUB_TOKEN` ambient env var (last-resort fallback so unrelated developer PATs do not shadow a valid saved Copilot login)
 
 ### Environment Variables
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `GITHUB_TOKEN` | Override the stored GitHub token | Token file |
-| `ANTHROPIC_API_KEY` | Require an API key for the direct `/v1/messages` route | Unset |
-| `BIG_MODEL` | Upstream model used for Anthropic `opus` requests | `claude-opus-4.5` |
-| `MIDDLE_MODEL` | Upstream model used for Anthropic `sonnet` requests | `claude-sonnet-4.5` |
-| `SMALL_MODEL` | Upstream model used for Anthropic `haiku` requests | `claude-haiku-4.5` |
-| `MAX_TOKENS_LIMIT` | Maximum Anthropic `max_tokens` forwarded upstream | `4096` |
-| `MIN_TOKENS_LIMIT` | Minimum Anthropic `max_tokens` forwarded upstream | `100` |
-| `AMP_API_KEY` | API key injected when proxying Amp management routes | Amp secrets file or unset |
-| `AMP_UPSTREAM_URL` | Base URL for Amp management routes when proxying is allowed | `https://ampcode.com` |
+| `COPILOT_GITHUB_TOKEN` | Primary GitHub Copilot credential | Unset |
+| `COPILOT_GITHUB_TOKEN_FILE` | Path to file containing GitHub Copilot credential | Unset |
+| `GITHUB_TOKEN` | Last-resort fallback GitHub credential | Unset |
+| `PROXY_API_KEY` | Shared secret enforced uniformly across all functional routes (`Bearer` or `x-api-key`) | Unset |
+| `PROXY_API_KEY_FILE` | Path to file containing shared proxy access secret | Unset |
+| `ANTHROPIC_API_KEY` | Legacy alias for `PROXY_API_KEY` (enforced across all routes when set) | Unset |
+| `MAX_BODY_SIZE_MB` | Max request body & decompressed gzip size in MiB (`--max-body-mb`) | `32` |
+| `ENABLE_AMP_CLOUD` | Allow forwarding unhandled Amp management routes to `AMP_UPSTREAM_URL` (`--enable-amp-cloud`) | `false` |
+| `ENABLE_DROID_CLOUD` | Allow forwarding non-LLM Droid control-plane routes to `FACTORY_UPSTREAM_URL` (`--enable-droid-cloud`) | `false` |
+| `AMP_GITHUB_TOKEN` | Dedicated read-only GitHub token for `--amp-local` `repos/*` & `search/*` helper bridge | Unset (bridge disabled) |
+| `AMP_GITHUB_TOKEN_FILE` | File path for `AMP_GITHUB_TOKEN` | Unset |
+| `COPILOT_API_VERSION` | Upstream `x-github-api-version` header | `2026-08-01` |
+| `COPILOT_EDITOR_VERSION` | Upstream `editor-version` header | `vscode/1.115.0` |
+| `COPILOT_PLUGIN_VERSION` | Upstream `editor-plugin-version` header | `copilot-chat/0.44.0` |
+| `BIG_MODEL` | Upstream model used for translated Anthropic `opus` requests | `claude-opus-4.5` |
+| `MIDDLE_MODEL` | Upstream model used for translated Anthropic `sonnet` requests | `claude-sonnet-4.5` |
+| `SMALL_MODEL` | Upstream model used for translated Anthropic `haiku` requests | `claude-haiku-4.5` |
+| `MAX_TOKENS_LIMIT` | Maximum translated Anthropic `max_tokens` forwarded upstream | `4096` |
+| `MIN_TOKENS_LIMIT` | Minimum translated Anthropic `max_tokens` forwarded upstream | `100` |
+| `AMP_API_KEY` | API key injected when `--enable-amp-cloud` proxies Amp management routes | Amp secrets file or unset |
+| `AMP_UPSTREAM_URL` | Base URL for Amp management routes when `--enable-amp-cloud` is set | `https://ampcode.com` |
 | `AMP_THREADS_DIR` | Override the local Amp thread directory used by `--amp-local` | `~/.local/share/amp/threads` |
 | `FACTORY_API_BASE_URL` | Base URL that Droid uses for Factory API calls when you point Droid at this proxy | Unset |
 | `FACTORY_APP_BASE_URL` | Base URL that Droid uses for Factory app/web routes when you point Droid at this proxy | Unset |
-| `FACTORY_TELEMETRY_INGEST_URL` | Base URL that Droid uses for telemetry ingest when you want telemetry to hit this proxy or another override | Unset |
-| `FACTORY_WORKOS_BASE_URL` | Base URL that Droid uses for WorkOS-related requests when overriding Factory endpoints | Unset |
-| `FACTORY_UPSTREAM_URL` | Base URL for Droid control-plane routes when proxying is allowed | `https://api.factory.ai` |
+| `FACTORY_TELEMETRY_INGEST_URL` | Base URL that Droid uses for telemetry ingest | Unset |
+| `FACTORY_WORKOS_BASE_URL` | Base URL that Droid uses for WorkOS-related requests | Unset |
+| `FACTORY_UPSTREAM_URL` | Base URL for Droid control-plane routes when `--enable-droid-cloud` is set | `https://api.factory.ai` |
 | `DROID_LOCAL_USER_ID` | User ID returned by `--droid-local` `whoami` | `u_local` |
 | `DROID_LOCAL_ORG_ID` | Org ID returned by `--droid-local` `whoami` and feature flags | `o_local` |
 | `JINA_API_KEY` | Optional API key for Jina search/reader backend | Unset |
@@ -246,15 +260,49 @@ copilot-api-proxy server --log-level debug
 RUST_LOG=copilot_api_proxy=debug,tower_http=debug copilot-api-proxy server
 ```
 
-### Anthropic Route Authentication
+### Proxy Authentication, Kubernetes Readiness & LiteLLM `v1.110.4` Backend
 
-To require an API key for the direct `/v1/messages` route:
+To require a shared secret across **all** proxy routes (mandatory when binding to `0.0.0.0` in containers/Kubernetes):
 
 ```bash
-ANTHROPIC_API_KEY=your-secret-key copilot-api-proxy server
+COPILOT_GITHUB_TOKEN_FILE=/var/run/secrets/copilot/github_token \
+PROXY_API_KEY=sk-proxy-secret \
+copilot-api-proxy server --host 0.0.0.0 --port 9876
 ```
 
-Clients must then provide the key via `x-api-key` or `Authorization: Bearer ...`.
+- Clients authenticate with either `Authorization: Bearer <key>` or `x-api-key: <key>`.
+- `GET /healthz` and `GET /readyz` remain unauthenticated for Kubernetes `livenessProbe` and `readinessProbe`.
+- `GET /v1/usage` returns sanitized plan and numerical quota data only (stripping personal GitHub login, organization memberships, and internal URLs).
+- Synthetic active health-check probes from **LiteLLM `v1.110.4`** (`GET /health` / `background_health_checks`) are answered locally based on Copilot session readiness so zero monthly premium requests are burned.
+
+Reference **LiteLLM `v1.110.4`** `config.yaml`:
+
+```yaml
+model_list:
+  - model_name: claude-opus-4-7
+    litellm_params:
+      model: anthropic/claude-opus-4.7
+      api_base: http://copilot-api-proxy:9876
+      api_key: os.environ/COPILOT_PROXY_API_KEY
+
+  - model_name: gpt-5.4
+    litellm_params:
+      model: openai/gpt-5.4
+      api_base: http://copilot-api-proxy:9876/v1
+      api_key: os.environ/COPILOT_PROXY_API_KEY
+    model_info:
+      mode: responses
+      supported_endpoints: ["/v1/chat/completions", "/v1/responses"]
+
+  - model_name: text-embedding-3-small
+    litellm_params:
+      model: openai/text-embedding-3-small
+      api_base: http://copilot-api-proxy:9876/v1
+      api_key: os.environ/COPILOT_PROXY_API_KEY
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+```
 
 ### Amp Local Mode
 
@@ -320,12 +368,12 @@ Under `--droid-local`, unsupported non-LLM Droid routes return `501 Not Implemen
 6. Amp provider routes are handled locally when supported; Amp management routes are proxied to `ampcode.com` by default, while `--amp-local` serves the supported local subset, stubs `/news.rss`, and rejects other Amp fallbacks with `501 Not Implemented`.
 7. Droid LLM routes are always handled locally through Copilot-compatible adapters. Droid control-plane routes are proxied to Factory by default, while `--droid-local` serves the supported local subset and rejects unsupported upstream fallbacks with `501 Not Implemented`.
 
-### Sticky Inference
+### Per-Turn Initiator Attribution
 
-For OpenAI chat/responses requests and converted Anthropic/Gemini requests, the proxy inspects message history:
+For OpenAI chat/responses requests, Anthropic Messages, and Gemini requests, `X-Initiator` is determined strictly from the **active/final turn**:
 
-- Requests with only user turns are marked `X-Initiator: user`
-- Requests containing prior `assistant` or `tool` turns are marked `X-Initiator: agent`
+- Genuine new human prompts (including follow-up human turns in multi-turn conversations) are marked `X-Initiator: user`
+- Assistant/tool continuations, role-less Responses API tool items (`function_call_output`, `mcp_call`, `reasoning`, etc.), `tool_result` / `functionResponse` blocks, and verified Factory/Amp subagent workers are marked `X-Initiator: agent`
 - Vision inputs set `Copilot-Vision-Request: true`
 
 ## License

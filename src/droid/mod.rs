@@ -1,10 +1,15 @@
-//! Droid CLI integration: local LLM routing plus optional local control plane.
+//! Droid CLI integration: local LLM routing plus optional control plane.
+//!
+//! External control-plane forwarding to `api.factory.ai` is disabled by default
+//! unless `--enable-droid-cloud` is explicitly enabled (`FR-010`).
 
 pub mod local;
 
 use crate::error::Error;
+use crate::initiator::is_factory_client;
 use crate::llm;
 use crate::proxy::forward_response;
+use crate::security::header_carries_proxy_secret;
 use crate::server::AppState;
 use axum::Json;
 use axum::body::Bytes;
@@ -23,6 +28,9 @@ const SKIP_FORWARD_HEADERS: &[&str] = &[
     "te",
     "trailers",
     "upgrade",
+    "cookie",
+    "set-cookie",
+    "x-goog-api-key",
 ];
 
 /// Reverse proxy for Droid management and control-plane routes.
@@ -48,7 +56,7 @@ impl DroidManagementProxy {
         )
     }
 
-    fn with_upstream_url(upstream_url: String) -> Self {
+    pub fn with_upstream_url(upstream_url: String) -> Self {
         let client = Client::builder()
             .timeout(std::time::Duration::from_secs(60))
             .build()
@@ -59,60 +67,40 @@ impl DroidManagementProxy {
         }
     }
 
+    /// Forward a control-plane request to `api.factory.ai` when `--enable-droid-cloud` is active (`FR-010`).
+    ///
+    /// Strips cookies, `x-goog-api-key`, any header carrying the proxy's own access secret,
+    /// and strips `authorization` / `x-api-key` whenever `x-factory-client` is absent.
     pub async fn forward(
         &self,
         method: Method,
         path_and_query: &str,
         headers: HeaderMap,
         body: Bytes,
+        proxy_api_key: Option<&str>,
     ) -> Result<Response, Error> {
         let url = format!("{}{}", self.upstream_url, path_and_query);
         let mut req = self.client.request(method, &url);
+        let verified_factory_session = is_factory_client(&headers);
+
         for (key, value) in headers.iter() {
-            if !SKIP_FORWARD_HEADERS.contains(&key.as_str()) {
-                req = req.header(key, value);
+            let k = key.as_str();
+            if SKIP_FORWARD_HEADERS.contains(&k) {
+                continue;
             }
+            if header_carries_proxy_secret(value, proxy_api_key) {
+                continue;
+            }
+            if !verified_factory_session && (k == "authorization" || k == "x-api-key") {
+                continue;
+            }
+            req = req.header(key, value);
         }
         let resp = req.body(body).send().await?;
         forward_response(resp).await
     }
 }
 
-/// Top-level `/api/<segment>` segments that the Droid CLI talks to.
-///
-/// Anything matched here is owned by the Droid branch (proxied to
-/// `FACTORY_UPSTREAM_URL` by default, served locally or 501'd under
-/// `--droid-local`). It must NEVER fall through to the Amp branch and hit
-/// `ampcode.com`.
-///
-/// Inventory verified against the `droid` CLI binary (v0.153.1):
-///   - `app/auth/me`
-///   - `cli/whoami`, `cli/org`
-///   - `connectors/list`, `connectors/link`, `connectors/disconnect`,
-///     `connectors/tools/list`, `connectors/tools/call`
-///   - `feature-flags`
-///   - `organization/managed-settings`, `organization/agent-readiness-reports`,
-///     `organization/subscription/set-overage-preference`,
-///     `organization/agent-effectiveness/usage`, `organization/members`
-///   - `sessions/create`, `sessions/{id}` and its subpaths
-///     (`update-settings`, `update-title`, `message/create`, `droid-status`,
-///     `archive`, `unarchive`, `privacy`, `git-ai/checkpoints`, `git-ai/notes`,
-///     `git-ai/pull-requests`, `mission/metadata`, `pin`), `sessions/pinned`
-///   - `llm/o/v1/*`, `llm/a/v1/*`, `llm/g/v1/generate`,
-///     `llm/custom/usage`, `llm/failed-requests`
-///   - `daemon/heartbeat`
-///   - `hello`
-///   - `ingest`, `otlp/traces/ingest`         (telemetry; note: NOT under `/api/telemetry/`)
-///   - `integrations/org/check`, `integrations/scm/repositories`, `integrations/slack/*`
-///   - `tools/web-search`, `tools/get-url-contents`, `tools/slack/post-message`,
-///     `tools/slack/post-file`
-///   - `v0/computers[...]`, `v0/automations[...]`, `v0/act-as-grants/verify`
-///   - `automations/sync`, `automations/{id}/visual`,
-///     `automations/{id}/runs/failure`
-///   - `billing/limits`
-///   - `bug-reports`
-///   - `binary-download-plan`
-///   - `vscode-extension`
 pub fn matches_api_path(path: &str) -> bool {
     let head = path.split('/').next().unwrap_or(path);
     matches!(
@@ -160,9 +148,20 @@ pub async fn handle_api_request(
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or(uri.path());
+
+    if !state.security.enable_droid_cloud {
+        return Ok(droid_cloud_disabled_response(&method, pq, path));
+    }
+
     state
         .droid_management
-        .forward(method, pq, headers, body)
+        .forward(
+            method,
+            pq,
+            headers,
+            body,
+            state.security.proxy_api_key.as_deref(),
+        )
         .await
 }
 
@@ -180,12 +179,18 @@ async fn handle_llm_request(
         .unwrap_or(uri.path());
 
     if matches!(llm_path, "custom/usage" | "failed-requests") {
-        if state.droid_local.is_some() {
+        if state.droid_local.is_some() || !state.security.enable_droid_cloud {
             return Ok(Json(serde_json::json!({ "ok": true })).into_response());
         }
         return state
             .droid_management
-            .forward(method, pq, headers, body)
+            .forward(
+                method,
+                pq,
+                headers,
+                body,
+                state.security.proxy_api_key.as_deref(),
+            )
             .await;
     }
 
@@ -209,7 +214,6 @@ async fn handle_llm_request(
             uri.query(),
             &headers,
             body,
-            false,
         )
         .await;
     }
@@ -238,9 +242,19 @@ async fn handle_llm_request(
         ));
     }
 
+    if !state.security.enable_droid_cloud {
+        return Ok(droid_cloud_disabled_response(&method, pq, llm_path));
+    }
+
     state
         .droid_management
-        .forward(method, pq, headers, body)
+        .forward(
+            method,
+            pq,
+            headers,
+            body,
+            state.security.proxy_api_key.as_deref(),
+        )
         .await
 }
 
@@ -274,13 +288,36 @@ fn droid_local_fallback_response(
         .into_response()
 }
 
+fn droid_cloud_disabled_response(method: &Method, pq: &str, route: &str) -> Response {
+    tracing::warn!(
+        target: "droid_proxy",
+        method = %method,
+        path = %pq,
+        "Blocked external Factory cloud fallback (--enable-droid-cloud is not set)"
+    );
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(serde_json::json!({
+            "error": {
+                "message": format!(
+                    "External Droid/Factory cloud forwarding is disabled for {} {} ('{}'). Pass --droid-local or --enable-droid-cloud.",
+                    method, pq, route
+                ),
+                "type": "external_cloud_disabled",
+                "path": pq,
+                "method": method.as_str()
+            }
+        })),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::matches_api_path;
 
     #[test]
     fn matches_control_plane_paths() {
-        // Confirmed against droid CLI binary v0.153.1.
         assert!(matches_api_path("app/auth/me"));
         assert!(matches_api_path("sessions"));
         assert!(matches_api_path("cli/whoami"));
@@ -330,7 +367,6 @@ mod tests {
         assert!(matches_api_path("bug-reports"));
         assert!(matches_api_path("binary-download-plan"));
         assert!(matches_api_path("vscode-extension"));
-        // Older alias still kept for compatibility.
         assert!(matches_api_path("telemetry/cli-ingest"));
     }
 

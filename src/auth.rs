@@ -1,12 +1,100 @@
-//! Authentication: GitHub OAuth device flow, token exchange, and lifecycle management.
+//! Authentication: GitHub OAuth device flow, client identity profile, token exchange,
+//! and session lifecycle management.
 
+use crate::config::{AccountCredentialSource, CredentialSourceKind};
 use crate::error::Error;
+use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Deserialize;
+use std::fmt;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
 const CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
+const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+
+pub const DEFAULT_COPILOT_INTEGRATION_ID: &str = "vscode-chat";
+pub const DEFAULT_EDITOR_VERSION: &str = "vscode/1.115.0";
+pub const DEFAULT_PLUGIN_VERSION: &str = "copilot-chat/0.44.0";
+pub const DEFAULT_USER_AGENT: &str = "GitHubCopilotChat/0.44.0";
+pub const DEFAULT_GITHUB_API_VERSION: &str = "2026-08-01";
+
+// ============================================================================
+// Client Identity Profile (`FR-001`, `FR-002`)
+// ============================================================================
+
+/// Coordinated upstream VS Code Copilot Chat identity headers shared across
+/// token exchange, usage lookups, and CAPI runtime calls (`data-model.md` §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientIdentityProfile {
+    pub integration_id: &'static str,
+    pub editor_version: String,
+    pub plugin_version: String,
+    pub user_agent: String,
+    pub api_version: String,
+}
+
+impl Default for ClientIdentityProfile {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl ClientIdentityProfile {
+    pub fn from_env() -> Self {
+        let editor_version = std::env::var("COPILOT_EDITOR_VERSION")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_EDITOR_VERSION.to_string());
+
+        let plugin_version = std::env::var("COPILOT_PLUGIN_VERSION")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_PLUGIN_VERSION.to_string());
+
+        let user_agent = if let Some(ver) = plugin_version.strip_prefix("copilot-chat/") {
+            format!("GitHubCopilotChat/{ver}")
+        } else {
+            DEFAULT_USER_AGENT.to_string()
+        };
+
+        let api_version = std::env::var("COPILOT_API_VERSION")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_GITHUB_API_VERSION.to_string());
+
+        Self {
+            integration_id: DEFAULT_COPILOT_INTEGRATION_ID,
+            editor_version,
+            plugin_version,
+            user_agent,
+            api_version,
+        }
+    }
+
+    pub fn apply_common_headers(&self, headers: &mut HeaderMap) {
+        headers.insert(
+            "copilot-integration-id",
+            HeaderValue::from_static(self.integration_id),
+        );
+        if let Ok(val) = HeaderValue::from_str(&self.editor_version) {
+            headers.insert("editor-version", val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&self.plugin_version) {
+            headers.insert("editor-plugin-version", val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&self.user_agent) {
+            headers.insert("user-agent", val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&self.api_version) {
+            headers.insert("x-github-api-version", val);
+        }
+    }
+}
 
 // ============================================================================
 // Device Flow
@@ -50,7 +138,7 @@ async fn poll_for_token(device_code: &str, interval: u64) -> Result<String, Erro
     let mut current_interval = interval;
 
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(current_interval)).await;
+        tokio::time::sleep(Duration::from_secs(current_interval)).await;
 
         #[derive(Deserialize)]
         struct Resp {
@@ -79,7 +167,6 @@ async fn poll_for_token(device_code: &str, interval: u64) -> Result<String, Erro
         match resp.error.as_deref() {
             Some("authorization_pending") => continue,
             Some("slow_down") => {
-                // GitHub wants us to poll less frequently - increase interval by 5 seconds
                 current_interval += 5;
                 continue;
             }
@@ -97,27 +184,52 @@ async fn poll_for_token(device_code: &str, interval: u64) -> Result<String, Erro
 struct TokenExchangeResponse {
     token: String,
     refresh_in: i64,
-    /// Map of endpoint labels to their base URLs.
-    /// The key "api" holds the Copilot API base URL, which varies by plan
-    /// (individual, business, enterprise).
+    #[serde(default)]
+    expires_at: Option<i64>,
     #[serde(default)]
     endpoints: std::collections::HashMap<String, String>,
 }
 
-async fn exchange_token(github_token: &str) -> Result<TokenExchangeResponse, Error> {
-    reqwest::Client::new()
-        .get("https://api.github.com/copilot_internal/v2/token")
-        .header("Authorization", format!("token {}", github_token))
+async fn exchange_token(
+    client: &reqwest::Client,
+    github_api_base: &str,
+    credential: &AccountCredentialSource,
+    identity: &ClientIdentityProfile,
+) -> Result<TokenExchangeResponse, Error> {
+    let mut headers = HeaderMap::new();
+    identity.apply_common_headers(&mut headers);
+
+    let url = format!(
+        "{}/copilot_internal/v2/token",
+        github_api_base.trim_end_matches('/')
+    );
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("token {}", credential.token))
         .header("Accept", "application/json")
-        .header("editor-version", "vscode/1.114.0")
-        .header("editor-plugin-version", "copilot-chat/0.26.7")
-        .header("user-agent", "GitHubCopilotChat/0.26.7")
-        .header("x-github-api-version", "2026-01-09")
+        .headers(headers)
         .send()
-        .await?
-        .json()
+        .await?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let preview = &body[..body.floor_char_boundary(200)];
+        let ambient_hint = if credential.source == CredentialSourceKind::AmbientGithubEnv
+            && matches!(status.as_u16(), 401 | 403 | 404)
+        {
+            " (Note: credential was loaded from ambient GITHUB_TOKEN, which may be a PAT or non-Copilot OAuth token rejected by /copilot_internal/v2/token. Run `copilot-api-proxy auth` or set COPILOT_GITHUB_TOKEN / COPILOT_GITHUB_TOKEN_FILE.)"
+        } else {
+            ""
+        };
+        return Err(Error::Auth(format!(
+            "Token exchange failed with HTTP {status}: {preview}{ambient_hint}"
+        )));
+    }
+
+    resp.json()
         .await
-        .map_err(|e| Error::Auth(format!("Token exchange failed: {}", e)))
+        .map_err(|e| Error::Auth(format!("Token exchange JSON parse failed: {}", e)))
 }
 
 // ============================================================================
@@ -127,27 +239,127 @@ async fn exchange_token(github_token: &str) -> Result<TokenExchangeResponse, Err
 struct CopilotToken {
     token: String,
     api_base: String,
-    refresh_at: std::time::SystemTime,
+    refresh_at: SystemTime,
+    expires_at: SystemTime,
 }
 
-/// Thread-safe token manager with background refresh
+impl fmt::Debug for CopilotToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CopilotToken")
+            .field("token", &"[REDACTED]")
+            .field("api_base", &self.api_base)
+            .field("refresh_at", &self.refresh_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Thread-safe token manager with proactive background refresh and reactive revocation recovery.
 pub struct TokenManager {
     pub(crate) github_token: String,
+    pub(crate) github_api_base: String,
+    pub(crate) identity: ClientIdentityProfile,
+    credential: AccountCredentialSource,
+    client: reqwest::Client,
     copilot_token: Arc<RwLock<Option<CopilotToken>>>,
     refresh_handle: JoinHandle<()>,
 }
 
+impl fmt::Debug for TokenManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenManager")
+            .field("github_token", &"[REDACTED]")
+            .field("github_api_base", &self.github_api_base)
+            .field("identity", &self.identity)
+            .finish()
+    }
+}
+
 impl TokenManager {
     pub async fn new(github_token: String) -> Result<Self, Error> {
-        let initial = Self::fetch_token(&github_token).await?;
+        Self::from_credential(AccountCredentialSource {
+            token: github_token,
+            source: CredentialSourceKind::CopilotEnv,
+        })
+        .await
+    }
+
+    pub async fn from_credential(credential: AccountCredentialSource) -> Result<Self, Error> {
+        let github_api_base = std::env::var("COPILOT_GITHUB_API_URL")
+            .ok()
+            .map(|u| u.trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE.to_string());
+        Self::with_github_api_base(credential, github_api_base, ClientIdentityProfile::from_env())
+            .await
+    }
+
+    pub async fn with_github_api_base(
+        credential: AccountCredentialSource,
+        github_api_base: String,
+        identity: ClientIdentityProfile,
+    ) -> Result<Self, Error> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let initial =
+            Self::fetch_token(&client, &github_api_base, &credential, &identity).await?;
         let copilot_token = Arc::new(RwLock::new(Some(initial)));
-        let refresh_handle = Self::spawn_refresh(github_token.clone(), Arc::clone(&copilot_token));
+        let refresh_handle = Self::spawn_refresh(
+            client.clone(),
+            github_api_base.clone(),
+            credential.clone(),
+            identity.clone(),
+            Arc::clone(&copilot_token),
+        );
 
         Ok(Self {
-            github_token,
+            github_token: credential.token.clone(),
+            github_api_base,
+            identity,
+            credential,
+            client,
             copilot_token,
             refresh_handle,
         })
+    }
+
+    /// Construct a pre-seeded `TokenManager` without initial network exchange (for unit/router tests).
+    pub fn with_static_token_for_tests(
+        github_token: String,
+        copilot_token_value: String,
+        api_base: String,
+        github_api_base: String,
+        ttl: Duration,
+    ) -> Self {
+        let credential = AccountCredentialSource {
+            token: github_token.clone(),
+            source: CredentialSourceKind::CopilotEnv,
+        };
+        let identity = ClientIdentityProfile::from_env();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("test reqwest client");
+        let now = SystemTime::now();
+        let copilot_token = Arc::new(RwLock::new(Some(CopilotToken {
+            token: copilot_token_value,
+            api_base: api_base.trim_end_matches('/').to_string(),
+            refresh_at: now + ttl,
+            expires_at: now + ttl,
+        })));
+        let refresh_handle = tokio::spawn(async {
+            futures::future::pending::<()>().await;
+        });
+        Self {
+            github_token,
+            github_api_base: github_api_base.trim_end_matches('/').to_string(),
+            identity,
+            credential,
+            client,
+            copilot_token,
+            refresh_handle,
+        }
     }
 
     pub async fn get_token(&self) -> Result<String, Error> {
@@ -168,34 +380,95 @@ impl TokenManager {
             .ok_or_else(|| Error::Auth("No token available".into()))
     }
 
-    /// Force an immediate token refresh (e.g. after receiving a 401 from upstream).
-    ///
-    /// The caller passes the `stale_token` that triggered the 401. Holding the
-    /// write lock for the duration prevents concurrent refreshes — if another
-    /// caller already refreshed, the token won't match and we skip.
+    /// Returns `true` iff a cached Copilot session token exists and has not passed `expires_at` (`FR-009`, `FR-018`).
+    pub async fn is_healthy(&self) -> bool {
+        let guard = self.copilot_token.read().await;
+        guard
+            .as_ref()
+            .is_some_and(|t| SystemTime::now() < t.expires_at)
+    }
+
+    /// Returns `true` if `is_healthy()` holds, or attempts a single synchronized refresh if expired (`FR-009`, `FR-018`).
+    pub async fn ensure_healthy(&self) -> bool {
+        if self.is_healthy().await {
+            return true;
+        }
+        let mut guard = self.copilot_token.write().await;
+        if guard
+            .as_ref()
+            .is_some_and(|t| SystemTime::now() < t.expires_at)
+        {
+            return true;
+        }
+        match Self::fetch_token(
+            &self.client,
+            &self.github_api_base,
+            &self.credential,
+            &self.identity,
+        )
+        .await
+        {
+            Ok(new_tok) => {
+                *guard = Some(new_tok);
+                true
+            }
+            Err(err) => {
+                tracing::warn!("Session readiness refresh failed: {err}");
+                false
+            }
+        }
+    }
+
+    /// Force an immediate token refresh (after receiving 401 or session-revoked 403 from upstream).
     pub async fn force_refresh(&self, stale_token: &str) -> Result<(), Error> {
         let mut guard = self.copilot_token.write().await;
 
-        // Another caller may have already refreshed while we waited for the lock.
-        if let Some(current) = guard.as_ref() {
-            if current.token != stale_token {
-                tracing::debug!("Token already refreshed by another request, skipping");
-                return Ok(());
-            }
+        if let Some(current) = guard.as_ref()
+            && current.token != stale_token
+        {
+            tracing::debug!("Token already refreshed by another request, skipping");
+            return Ok(());
         }
 
         tracing::info!("Forcing Copilot token refresh");
-        let new = Self::fetch_token(&self.github_token).await?;
+        let new = Self::fetch_token(
+            &self.client,
+            &self.github_api_base,
+            &self.credential,
+            &self.identity,
+        )
+        .await?;
         *guard = Some(new);
         tracing::info!("Forced Copilot token refresh succeeded");
         Ok(())
     }
 
-    async fn fetch_token(github_token: &str) -> Result<CopilotToken, Error> {
-        let resp = exchange_token(github_token).await?;
-        let secs = resp.refresh_in.saturating_sub(60).max(1) as u64;
+    async fn fetch_token(
+        client: &reqwest::Client,
+        github_api_base: &str,
+        credential: &AccountCredentialSource,
+        identity: &ClientIdentityProfile,
+    ) -> Result<CopilotToken, Error> {
+        let resp = exchange_token(client, github_api_base, credential, identity).await?;
+        let now = SystemTime::now();
+        let now_epoch = now
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
 
-        // Extract API base URL from endpoints map, falling back to individual
+        let expires_in = resp
+            .expires_at
+            .map(|exp| exp.saturating_sub(now_epoch))
+            .unwrap_or(resp.refresh_in);
+
+        // Proactive refresh: `now + min(refresh_in, expires_in) - 60`, clamped to >= 1s
+        let proactive_secs = resp
+            .refresh_in
+            .min(expires_in)
+            .saturating_sub(60)
+            .max(1) as u64;
+        let hard_expiry_secs = expires_in.max(1) as u64;
+
         let api_base = match resp.endpoints.get("api") {
             Some(url) => {
                 let url = url.trim_end_matches('/').to_string();
@@ -205,8 +478,7 @@ impl TokenManager {
             None => {
                 let url = "https://api.individual.githubcopilot.com".to_string();
                 tracing::warn!(
-                    "Token exchange response missing 'api' endpoint, \
-                     falling back to {}",
+                    "Token exchange response missing 'api' endpoint, falling back to {}",
                     url
                 );
                 url
@@ -216,12 +488,16 @@ impl TokenManager {
         Ok(CopilotToken {
             token: resp.token,
             api_base,
-            refresh_at: std::time::SystemTime::now() + std::time::Duration::from_secs(secs),
+            refresh_at: now + Duration::from_secs(proactive_secs),
+            expires_at: now + Duration::from_secs(hard_expiry_secs),
         })
     }
 
     fn spawn_refresh(
-        github_token: String,
+        client: reqwest::Client,
+        github_api_base: String,
+        credential: AccountCredentialSource,
+        identity: ClientIdentityProfile,
         token: Arc<RwLock<Option<CopilotToken>>>,
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
@@ -231,21 +507,19 @@ impl TokenManager {
                     None => break,
                 };
 
-                // Use wall-clock time to handle sleep/wake correctly
-                let now = std::time::SystemTime::now();
+                let now = SystemTime::now();
                 if let Ok(duration) = refresh_at.duration_since(now) {
                     tokio::time::sleep(duration).await;
                 }
-                // If refresh_at is in the past (e.g., after sleep), refresh immediately
 
-                match Self::fetch_token(&github_token).await {
+                match Self::fetch_token(&client, &github_api_base, &credential, &identity).await {
                     Ok(new) => {
                         tracing::info!("Refreshed Copilot token");
                         *token.write().await = Some(new);
                     }
                     Err(e) => {
                         tracing::error!("Token refresh failed: {}", e);
-                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
                     }
                 }
             }
