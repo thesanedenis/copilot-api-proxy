@@ -1,4 +1,5 @@
-//! Axum server: router, handlers, LiteLLM route normalization, and application state.
+//! Axum server: router, handlers, Prometheus metrics wiring, LiteLLM route normalization,
+//! and application state.
 
 use crate::amp::AmpManagementProxy;
 use crate::amp::local::LocalAmpState;
@@ -8,6 +9,7 @@ use crate::droid::local::LocalDroidState;
 use crate::error::Error;
 use crate::health_probe::{healthz_handler, readyz_handler};
 use crate::llm;
+use crate::metrics::{MetricsRegistry, metrics_handler, track_http_metrics_middleware};
 use crate::proxy::ProxyClient;
 use crate::security::{SecurityPolicyConfig, enforce_security_middleware};
 use crate::web_backend::SearchProvider;
@@ -23,6 +25,7 @@ use tower_http::trace::MakeSpan;
 #[derive(Clone)]
 pub struct AppState {
     pub proxy: Arc<ProxyClient>,
+    pub metrics: Arc<MetricsRegistry>,
     pub security: Arc<SecurityPolicyConfig>,
     pub amp_management: Arc<AmpManagementProxy>,
     pub amp_local: Option<Arc<LocalAmpState>>,
@@ -60,6 +63,7 @@ impl AppState {
         search_model: Option<String>,
         security: SecurityPolicyConfig,
     ) -> Self {
+        let metrics = Arc::clone(proxy.metrics());
         let security = Arc::new(security);
         let amp_management = Arc::new(AmpManagementProxy::new());
         let amp_local_state = if amp_local {
@@ -84,6 +88,7 @@ impl AppState {
         };
         Self {
             proxy,
+            metrics,
             security,
             amp_management,
             amp_local: amp_local_state,
@@ -120,12 +125,14 @@ pub fn record_upstream(initiator: &str, path: &str) {
 
 pub fn create_router(state: AppState) -> Router {
     let max_body_bytes = state.security.max_body_bytes;
-    let middleware_state = state.clone();
+    let security_state = state.clone();
+    let metrics_state = state.clone();
 
     Router::new()
-        // Orchestrator health & readiness probes (`FR-009`)
+        // Orchestrator health, readiness, and Prometheus metrics endpoints
         .route("/healthz", get(healthz_handler))
         .route("/readyz", get(readyz_handler))
+        .route("/metrics", get(metrics_handler))
         // Sanitized usage endpoint + LiteLLM prefix aliases (`FR-016`, `FR-017`)
         .route("/v1/usage", get(usage_handler))
         .route("/v1/v1/usage", get(usage_handler))
@@ -181,10 +188,34 @@ pub fn create_router(state: AppState) -> Router {
         .merge(crate::amp::root_routes())
         .layer(tower_http::limit::RequestBodyLimitLayer::new(max_body_bytes))
         .layer(axum::middleware::from_fn_with_state(
-            middleware_state,
+            security_state,
             enforce_security_middleware,
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            metrics_state,
+            track_http_metrics_middleware,
+        ))
         .layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(CopilotMakeSpan))
+        .with_state(state)
+}
+
+/// Dedicated lightweight router for `--metrics-port` / `METRICS_PORT` serving
+/// only `/metrics`, `/healthz`, and `/readyz` for isolated Prometheus `ServiceMonitor` scraping,
+/// while preserving browser `Origin` and loopback `Host` DNS-rebinding guards.
+pub fn create_metrics_router(mut state: AppState) -> Router {
+    let mut sec = (*state.security).clone();
+    sec.metrics_require_auth = false;
+    state.security = Arc::new(sec);
+    let security_state = state.clone();
+
+    Router::new()
+        .route("/metrics", get(metrics_handler))
+        .route("/healthz", get(healthz_handler))
+        .route("/readyz", get(readyz_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            security_state,
+            enforce_security_middleware,
+        ))
         .with_state(state)
 }
 

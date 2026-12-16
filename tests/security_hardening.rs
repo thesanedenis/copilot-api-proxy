@@ -322,6 +322,7 @@ async fn blocks_path_traversal_gzip_bombs_and_locks_down_github_helper_bridge() 
         Arc::clone(&sec_default),
     ));
     let app_default = create_router(AppState {
+        metrics: Arc::clone(proxy.metrics()),
         proxy: Arc::clone(&proxy),
         security: sec_default,
         amp_management: Arc::new(AmpManagementProxy::new()),
@@ -441,6 +442,7 @@ async fn blocks_path_traversal_gzip_bombs_and_locks_down_github_helper_bridge() 
         Arc::clone(&sec_helper),
     ));
     let app_helper = create_router(AppState {
+        metrics: Arc::clone(proxy.metrics()),
         proxy,
         security: sec_helper,
         amp_management: Arc::new(AmpManagementProxy::new()),
@@ -557,6 +559,7 @@ async fn sanitizes_usage_endpoint_and_blocks_or_strips_external_cloud_headers() 
 
     // 1. Default cloud forwarding is OFF (`enable_amp_cloud = false`, `enable_droid_cloud = false`)
     let app_default = create_router(AppState {
+        metrics: Arc::clone(proxy.metrics()),
         proxy: Arc::clone(&proxy),
         security: Arc::new(SecurityPolicyConfig::default()),
         amp_management: Arc::new(AmpManagementProxy::with_upstream_url(mock_cloud_url.clone())),
@@ -616,6 +619,7 @@ async fn sanitizes_usage_endpoint_and_blocks_or_strips_external_cloud_headers() 
     // 2. When `--enable-amp-cloud` and `--enable-droid-cloud` are enabled, proxy key, cookies,
     // and unverified client auth headers MUST be stripped (`FR-010`, `SC-002`)!
     let app_cloud = create_router(AppState {
+        metrics: Arc::clone(proxy.metrics()),
         proxy,
         security: Arc::new(SecurityPolicyConfig {
             is_loopback_bind: true,

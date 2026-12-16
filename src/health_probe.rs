@@ -231,7 +231,22 @@ pub async fn respond_to_health_probe(state: &AppState, probe: HealthProbeInterce
         "Intercepted synthetic health probe locally (zero upstream quota)"
     );
 
-    if !state.proxy.ensure_session_healthy().await {
+    let surface_label = match probe.surface {
+        ProbeSurface::OpenAiChat => "openai_chat",
+        ProbeSurface::OpenAiResponses => "openai_responses",
+        ProbeSurface::AnthropicMessages => "anthropic_messages",
+    };
+    let trigger_label = match probe.trigger {
+        ProbeTrigger::ExplicitHeader => "explicit_header",
+        ProbeTrigger::LiteLlmSignature => "litellm_signature",
+    };
+
+    let healthy = state.proxy.ensure_session_healthy().await;
+    state
+        .metrics
+        .record_probe_intercept(surface_label, trigger_label, healthy);
+
+    if !healthy {
         let err_path = match probe.surface {
             ProbeSurface::AnthropicMessages => "/v1/messages",
             ProbeSurface::OpenAiChat => "/v1/chat/completions",

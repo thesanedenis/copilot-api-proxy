@@ -205,6 +205,7 @@ src/
 ├── config.rs        # Credential precedence, atomic 0600 storage, container-safe IDs, path confinement
 ├── security.rs      # Origin/Host DNS-rebinding guard, uniform Bearer/x-api-key auth, error shaping
 ├── health_probe.rs  # /healthz, /readyz & zero-quota LiteLLM v1.110.4 synthetic probe interceptor
+├── metrics.rs       # Zero-dependency Prometheus 0.0.4 metrics registry & HTTP RED middleware
 ├── auth.rs          # GitHub device flow, ClientIdentityProfile, token exchange & session manager
 ├── proxy.rs         # Copilot HTTP client, 401/403 revocation retry & sanitized /v1/usage
 ├── initiator.rs     # Strict per-turn X-Initiator classification and vision detection

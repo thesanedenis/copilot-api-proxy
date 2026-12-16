@@ -60,6 +60,12 @@ enum Commands {
         /// Disable implicit signature-based local interception of LiteLLM v1.110.4 health probes.
         #[arg(long)]
         disable_litellm_probe_intercept: bool,
+        /// Optional dedicated TCP port exposing `/metrics`, `/healthz`, and `/readyz` for Prometheus scraping.
+        #[arg(long)]
+        metrics_port: Option<u16>,
+        /// Require proxy access-key authentication on `GET /metrics` on the main server port.
+        #[arg(long)]
+        metrics_require_auth: bool,
         /// Search backend for web search and page extraction in --amp-local / --droid-local mode.
         #[arg(long, default_value = "jina", value_parser = clap::value_parser!(SearchProvider))]
         search_provider: SearchProvider,
@@ -105,6 +111,8 @@ async fn main() -> Result<()> {
             enable_droid_cloud,
             allow_unauthenticated_network,
             disable_litellm_probe_intercept,
+            metrics_port,
+            metrics_require_auth,
             search_provider,
             search_model,
         } => {
@@ -116,6 +124,8 @@ async fn main() -> Result<()> {
                 enable_droid_cloud,
                 allow_unauthenticated_network,
                 disable_litellm_probe_intercept,
+                metrics_require_auth,
+                metrics_port,
             };
             run_server(
                 &host,
@@ -172,9 +182,10 @@ async fn run_server(
     } else {
         None
     };
+    let metrics_port = security.metrics_port;
     let state =
         server::AppState::new(amp_local, droid_local, search_provider, model_opt, security).await?;
-    let app = server::create_router(state);
+    let app = server::create_router(state.clone());
 
     if amp_local {
         tracing::info!("Amp local mode enabled — management APIs served from local thread data");
@@ -183,8 +194,30 @@ async fn run_server(
         tracing::info!("Droid local mode enabled — Factory control-plane APIs served locally");
     }
 
+    if let Some(mport) = metrics_port {
+        if mport != port {
+            let metrics_listener =
+                tokio::net::TcpListener::bind(format!("{}:{}", host, mport)).await?;
+            tracing::info!(
+                "Dedicated Prometheus metrics listener on http://{}:{}/metrics",
+                host,
+                mport
+            );
+            let metrics_app = server::create_metrics_router(state);
+            tokio::spawn(async move {
+                if let Err(err) = axum::serve(metrics_listener, metrics_app).await {
+                    tracing::error!("Metrics listener stopped with error: {err}");
+                }
+            });
+        }
+    }
+
     let listener = tokio::net::TcpListener::bind(format!("{}:{}", host, port)).await?;
-    tracing::info!("Server listening on http://{}:{}", host, port);
+    tracing::info!(
+        "Server listening on http://{}:{} (Prometheus metrics at /metrics)",
+        host,
+        port
+    );
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {

@@ -36,6 +36,10 @@ pub struct SecurityPolicyConfig {
     pub amp_github_token: Option<String>,
     /// Intercept LiteLLM v1.110.4 synthetic model health-check probes locally (`default true`).
     pub intercept_litellm_probes: bool,
+    /// Require proxy access-key authentication on `GET /metrics` (`default false` for Prometheus scraping).
+    pub metrics_require_auth: bool,
+    /// Optional dedicated TCP port for Prometheus `/metrics` + `/healthz` + `/readyz` listener.
+    pub metrics_port: Option<u16>,
 }
 
 impl fmt::Debug for SecurityPolicyConfig {
@@ -58,6 +62,8 @@ impl fmt::Debug for SecurityPolicyConfig {
                 &self.amp_github_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("intercept_litellm_probes", &self.intercept_litellm_probes)
+            .field("metrics_require_auth", &self.metrics_require_auth)
+            .field("metrics_port", &self.metrics_port)
             .finish()
     }
 }
@@ -73,6 +79,8 @@ impl Default for SecurityPolicyConfig {
             enable_droid_cloud: false,
             amp_github_token: None,
             intercept_litellm_probes: true,
+            metrics_require_auth: false,
+            metrics_port: None,
         }
     }
 }
@@ -87,6 +95,8 @@ pub struct SecurityCliOptions {
     pub enable_droid_cloud: bool,
     pub allow_unauthenticated_network: bool,
     pub disable_litellm_probe_intercept: bool,
+    pub metrics_require_auth: bool,
+    pub metrics_port: Option<u16>,
 }
 
 impl SecurityPolicyConfig {
@@ -115,6 +125,13 @@ impl SecurityPolicyConfig {
         let amp_github_token = resolve_amp_github_token()?;
         let intercept_litellm_probes =
             !(opts.disable_litellm_probe_intercept || env_bool("DISABLE_LITELLM_PROBE_INTERCEPT"));
+        let metrics_require_auth = opts.metrics_require_auth || env_bool("METRICS_REQUIRE_AUTH");
+        let metrics_port = opts.metrics_port.or_else(|| {
+            std::env::var("METRICS_PORT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u16>().ok())
+                .filter(|&p| p > 0)
+        });
 
         let policy = Self {
             is_loopback_bind,
@@ -125,6 +142,8 @@ impl SecurityPolicyConfig {
             enable_droid_cloud,
             amp_github_token,
             intercept_litellm_probes,
+            metrics_require_auth,
+            metrics_port,
         };
         policy.validate_startup(host)?;
         Ok(policy)
@@ -372,6 +391,7 @@ pub async fn enforce_security_middleware(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"));
     if has_origin || is_cross_site {
+        state.metrics.record_security_rejection("cross_origin");
         return shaped_security_error(
             StatusCode::FORBIDDEN,
             path,
@@ -383,6 +403,7 @@ pub async fn enforce_security_middleware(
     if state.security.is_loopback_bind {
         if let Some(host_val) = headers.get("host").and_then(|v| v.to_str().ok()) {
             if !is_loopback_host(host_val) {
+                state.metrics.record_security_rejection("untrusted_host");
                 return shaped_security_error(
                     StatusCode::FORBIDDEN,
                     path,
@@ -392,6 +413,7 @@ pub async fn enforce_security_middleware(
         } else if let Some(uri_host) = req.uri().host()
             && !is_loopback_host(uri_host)
         {
+            state.metrics.record_security_rejection("untrusted_host");
             return shaped_security_error(
                 StatusCode::FORBIDDEN,
                 path,
@@ -400,17 +422,24 @@ pub async fn enforce_security_middleware(
         }
     }
 
-    // 3. Exempt orchestrator liveness/readiness probes from API key auth (`FR-009`).
-    if (*method == Method::GET || *method == Method::HEAD)
-        && (path == "/healthz" || path == "/readyz")
-    {
-        return next.run(req).await;
+    // 3. Exempt orchestrator liveness/readiness probes and (unless `--metrics-require-auth`
+    //    is set) Prometheus `/metrics` scraping from API-key auth (`FR-009`).
+    if *method == Method::GET || *method == Method::HEAD {
+        if path == "/healthz" || path == "/readyz" {
+            return next.run(req).await;
+        }
+        if path == "/metrics" && !state.security.metrics_require_auth {
+            return next.run(req).await;
+        }
     }
 
     // 4. Enforce uniform proxy access-key auth when configured (`FR-009`).
     if let Some(expected) = state.security.proxy_api_key.as_deref()
         && !request_matches_proxy_key(headers, path, expected)
     {
+        state
+            .metrics
+            .record_security_rejection("unauthorized_api_key");
         return shaped_security_error(
             StatusCode::UNAUTHORIZED,
             path,

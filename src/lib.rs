@@ -11,6 +11,7 @@ pub mod gemini;
 pub mod health_probe;
 pub mod initiator;
 pub mod llm;
+pub mod metrics;
 pub mod proxy;
 pub mod security;
 pub mod server;

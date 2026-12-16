@@ -262,6 +262,7 @@ pub struct TokenManager {
     credential: AccountCredentialSource,
     client: reqwest::Client,
     copilot_token: Arc<RwLock<Option<CopilotToken>>>,
+    pub(crate) metrics: Arc<crate::metrics::MetricsRegistry>,
     refresh_handle: JoinHandle<()>,
 }
 
@@ -299,11 +300,35 @@ impl TokenManager {
         github_api_base: String,
         identity: ClientIdentityProfile,
     ) -> Result<Self, Error> {
+        Self::with_github_api_base_and_metrics(
+            credential,
+            github_api_base,
+            identity,
+            Arc::new(crate::metrics::MetricsRegistry::new()),
+        )
+        .await
+    }
+
+    pub async fn with_github_api_base_and_metrics(
+        credential: AccountCredentialSource,
+        github_api_base: String,
+        identity: ClientIdentityProfile,
+        metrics: Arc<crate::metrics::MetricsRegistry>,
+    ) -> Result<Self, Error> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()?;
-        let initial =
-            Self::fetch_token(&client, &github_api_base, &credential, &identity).await?;
+        let initial = match Self::fetch_token(&client, &github_api_base, &credential, &identity).await
+        {
+            Ok(tok) => {
+                metrics.record_token_exchange("initial", true);
+                tok
+            }
+            Err(err) => {
+                metrics.record_token_exchange("initial", false);
+                return Err(err);
+            }
+        };
         let copilot_token = Arc::new(RwLock::new(Some(initial)));
         let refresh_handle = Self::spawn_refresh(
             client.clone(),
@@ -311,6 +336,7 @@ impl TokenManager {
             credential.clone(),
             identity.clone(),
             Arc::clone(&copilot_token),
+            Arc::clone(&metrics),
         );
 
         Ok(Self {
@@ -320,6 +346,7 @@ impl TokenManager {
             credential,
             client,
             copilot_token,
+            metrics,
             refresh_handle,
         })
     }
@@ -358,6 +385,7 @@ impl TokenManager {
             credential,
             client,
             copilot_token,
+            metrics: Arc::new(crate::metrics::MetricsRegistry::new()),
             refresh_handle,
         }
     }
@@ -378,6 +406,18 @@ impl TokenManager {
             .as_ref()
             .map(|t| t.api_base.clone())
             .ok_or_else(|| Error::Auth("No token available".into()))
+    }
+
+    /// Returns `(is_healthy, remaining_expiry_seconds)` for Prometheus scrape gauges.
+    pub async fn session_metrics_state(&self) -> (bool, f64) {
+        let guard = self.copilot_token.read().await;
+        let Some(tok) = guard.as_ref() else {
+            return (false, 0.0);
+        };
+        match tok.expires_at.duration_since(SystemTime::now()) {
+            Ok(rem) => (true, rem.as_secs_f64()),
+            Err(_) => (false, 0.0),
+        }
     }
 
     /// Returns `true` iff a cached Copilot session token exists and has not passed `expires_at` (`FR-009`, `FR-018`).
@@ -409,10 +449,12 @@ impl TokenManager {
         .await
         {
             Ok(new_tok) => {
+                self.metrics.record_token_exchange("readiness", true);
                 *guard = Some(new_tok);
                 true
             }
             Err(err) => {
+                self.metrics.record_token_exchange("readiness", false);
                 tracing::warn!("Session readiness refresh failed: {err}");
                 false
             }
@@ -421,6 +463,15 @@ impl TokenManager {
 
     /// Force an immediate token refresh (after receiving 401 or session-revoked 403 from upstream).
     pub async fn force_refresh(&self, stale_token: &str) -> Result<(), Error> {
+        self.force_refresh_with_trigger(stale_token, "reactive_401")
+            .await
+    }
+
+    pub async fn force_refresh_with_trigger(
+        &self,
+        stale_token: &str,
+        trigger: &'static str,
+    ) -> Result<(), Error> {
         let mut guard = self.copilot_token.write().await;
 
         if let Some(current) = guard.as_ref()
@@ -430,17 +481,26 @@ impl TokenManager {
             return Ok(());
         }
 
-        tracing::info!("Forcing Copilot token refresh");
-        let new = Self::fetch_token(
+        tracing::info!("Forcing Copilot token refresh ({trigger})");
+        match Self::fetch_token(
             &self.client,
             &self.github_api_base,
             &self.credential,
             &self.identity,
         )
-        .await?;
-        *guard = Some(new);
-        tracing::info!("Forced Copilot token refresh succeeded");
-        Ok(())
+        .await
+        {
+            Ok(new) => {
+                self.metrics.record_token_exchange(trigger, true);
+                *guard = Some(new);
+                tracing::info!("Forced Copilot token refresh succeeded");
+                Ok(())
+            }
+            Err(err) => {
+                self.metrics.record_token_exchange(trigger, false);
+                Err(err)
+            }
+        }
     }
 
     async fn fetch_token(
@@ -499,6 +559,7 @@ impl TokenManager {
         credential: AccountCredentialSource,
         identity: ClientIdentityProfile,
         token: Arc<RwLock<Option<CopilotToken>>>,
+        metrics: Arc<crate::metrics::MetricsRegistry>,
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
             loop {
@@ -514,10 +575,12 @@ impl TokenManager {
 
                 match Self::fetch_token(&client, &github_api_base, &credential, &identity).await {
                     Ok(new) => {
+                        metrics.record_token_exchange("background", true);
                         tracing::info!("Refreshed Copilot token");
                         *token.write().await = Some(new);
                     }
                     Err(e) => {
+                        metrics.record_token_exchange("background", false);
                         tracing::error!("Token refresh failed: {}", e);
                         tokio::time::sleep(Duration::from_secs(30)).await;
                     }

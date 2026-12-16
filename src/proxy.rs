@@ -114,6 +114,14 @@ impl ProxyClient {
         })
     }
 
+    pub fn metrics(&self) -> &Arc<crate::metrics::MetricsRegistry> {
+        &self.token_manager.metrics
+    }
+
+    pub async fn session_metrics_state(&self) -> (bool, f64) {
+        self.token_manager.session_metrics_state().await
+    }
+
     pub async fn is_session_healthy(&self) -> bool {
         self.token_manager.is_healthy().await
     }
@@ -200,7 +208,12 @@ impl ProxyClient {
         // On 401, force-refresh the Copilot session token and retry once (`FR-003`).
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             tracing::warn!("Received 401 from upstream, attempting token refresh and single retry");
-            if self.token_manager.force_refresh(&token).await.is_ok() {
+            if self
+                .token_manager
+                .force_refresh_with_trigger(&token, "reactive_401")
+                .await
+                .is_ok()
+            {
                 let new_token = self.token_manager.get_token().await?;
                 let new_api_base = self.token_manager.get_api_base().await?;
                 return self
@@ -233,7 +246,12 @@ impl ProxyClient {
                 tracing::warn!(
                     "Received session-revoked 403 from upstream, attempting token refresh and single retry"
                 );
-                if self.token_manager.force_refresh(&token).await.is_ok() {
+                if self
+                    .token_manager
+                    .force_refresh_with_trigger(&token, "reactive_403")
+                    .await
+                    .is_ok()
+                {
                     let new_token = self.token_manager.get_token().await?;
                     let new_api_base = self.token_manager.get_api_base().await?;
                     return self
@@ -314,6 +332,7 @@ impl ProxyClient {
         let bytes = resp.bytes().await?;
         let snapshot: SanitizedUsageSnapshot = serde_json::from_slice(&bytes)
             .map_err(|e| Error::InvalidRequest(format!("Invalid upstream usage payload: {e}")))?;
+        self.token_manager.metrics.update_quota_snapshot(&snapshot);
         Ok((StatusCode::OK, Json(snapshot)).into_response())
     }
 
@@ -439,7 +458,19 @@ impl ProxyClient {
             req = req.header("Content-Type", ct);
         }
 
-        Ok(req.body(body.clone()).send().await?)
+        let started = Instant::now();
+        let result = req.body(body.clone()).send().await;
+        if track_upstream {
+            let status_code = result.as_ref().ok().map(|r| r.status().as_u16());
+            self.token_manager.metrics.record_upstream_request(
+                path,
+                initiator,
+                is_vision,
+                status_code,
+                started.elapsed().as_secs_f64(),
+            );
+        }
+        Ok(result?)
     }
 }
 

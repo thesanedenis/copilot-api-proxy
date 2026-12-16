@@ -24,7 +24,7 @@ A reverse proxy for GitHub Copilot that exposes OpenAI-compatible `/v1/*` routes
 - OpenAI-compatible passthrough on `/v1/*` (plus `/v1/v1/*` and root aliases `/chat/completions`, `/responses`, `/embeddings`, `/models`, `/messages` for LiteLLM `api_base` flexibility)
 - Anthropic-compatible `/v1/messages` and `/v1/messages/count_tokens` with native Claude model passthrough, allowlisted `anthropic-beta` forwarding, `stream_options` stripping, and `529 overloaded_error` passthrough
 - First-class multi-protocol backend support for **LiteLLM `v1.110.4`** (including zero-quota local interception of synthetic LiteLLM `/health` probes)
-- Container & Kubernetes ready: unauthenticated `/healthz` and `/readyz` probes, mandatory API-key enforcement on non-loopback binds (`0.0.0.0`), secret-file mounts, sanitized `/v1/usage`, and stateless operation on read-only filesystems without `HOME`
+- Container & Kubernetes ready: unauthenticated `/healthz`, `/readyz`, and Prometheus `/metrics` (`0.0.4` exposition format + optional dedicated `--metrics-port`), mandatory API-key enforcement on non-loopback binds (`0.0.0.0`), secret-file mounts, sanitized `/v1/usage`, and stateless operation on read-only filesystems without `HOME`
 - Local security hardening: Cross-Origin (`Origin`) and loopback DNS-Rebinding (`Host`) blocking, sandboxed thread/session storage IDs, bounded gzip decompression (`32 MiB` default), and opt-in external cloud forwarding (`--enable-amp-cloud`, `--enable-droid-cloud`)
 - Amp provider routes for OpenAI, Anthropic, and Gemini clients, plus optional `--amp-local` mode
 - Droid LLM routes for OpenAI Responses, Anthropic Messages, and Gemini generateContent-compatible requests, plus optional `--droid-local` mode
@@ -220,6 +220,8 @@ copilot-api-proxy service uninstall
 | `PROXY_API_KEY_FILE` | Path to file containing shared proxy access secret | Unset |
 | `ANTHROPIC_API_KEY` | Legacy alias for `PROXY_API_KEY` (enforced across all routes when set) | Unset |
 | `MAX_BODY_SIZE_MB` | Max request body & decompressed gzip size in MiB (`--max-body-mb`) | `32` |
+| `METRICS_PORT` | Optional dedicated TCP port serving `/metrics`, `/healthz`, and `/readyz` (`--metrics-port`) | Unset (served on main port) |
+| `METRICS_REQUIRE_AUTH` | Require proxy API key on `GET /metrics` on the main port (`--metrics-require-auth`) | `false` |
 | `ENABLE_AMP_CLOUD` | Allow forwarding unhandled Amp management routes to `AMP_UPSTREAM_URL` (`--enable-amp-cloud`) | `false` |
 | `ENABLE_DROID_CLOUD` | Allow forwarding non-LLM Droid control-plane routes to `FACTORY_UPSTREAM_URL` (`--enable-droid-cloud`) | `false` |
 | `AMP_GITHUB_TOKEN` | Dedicated read-only GitHub token for `--amp-local` `repos/*` & `search/*` helper bridge | Unset (bridge disabled) |
@@ -271,7 +273,8 @@ copilot-api-proxy server --host 0.0.0.0 --port 9876
 ```
 
 - Clients authenticate with either `Authorization: Bearer <key>` or `x-api-key: <key>`.
-- `GET /healthz` and `GET /readyz` remain unauthenticated for Kubernetes `livenessProbe` and `readinessProbe`.
+- `GET /healthz`, `GET /readyz`, and `GET /metrics` remain unauthenticated by default for Kubernetes `livenessProbe`, `readinessProbe`, and Prometheus scraping (or pass `--metrics-port 9090` / `--metrics-require-auth`).
+- Exported Prometheus metrics include `copilot_proxy_http_requests_total`, `copilot_proxy_http_request_duration_seconds`, `copilot_proxy_upstream_requests_total` (split by `endpoint`, `initiator="user|agent|none"`, `vision`, `status`), `copilot_proxy_upstream_duration_seconds`, `copilot_proxy_token_exchanges_total`, `copilot_proxy_session_healthy`, `copilot_proxy_session_expiry_seconds`, `copilot_proxy_security_rejections_total`, `copilot_proxy_health_probes_intercepted_total`, and passive `copilot_proxy_quota_*` gauges.
 - `GET /v1/usage` returns sanitized plan and numerical quota data only (stripping personal GitHub login, organization memberships, and internal URLs).
 - Synthetic active health-check probes from **LiteLLM `v1.110.4`** (`GET /health` / `background_health_checks`) are answered locally based on Copilot session readiness so zero monthly premium requests are burned.
 
