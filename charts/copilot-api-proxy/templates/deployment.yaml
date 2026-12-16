@@ -1,0 +1,194 @@
+{{- include "copilot-api-proxy.validate" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "copilot-api-proxy.fullname" . }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "copilot-api-proxy.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "copilot-api-proxy.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "copilot-api-proxy.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        {{- if not .Values.auth.existingSecretName }}
+        checksum/auth-secret: {{ include (print $.Template.BasePath "/secret-auth.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if not .Values.github.existingSecretName }}
+        checksum/github-secret: {{ include (print $.Template.BasePath "/secret-github.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if .Values.metrics.podAnnotations }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ if .Values.metrics.enabled }}{{ .Values.metrics.port | quote }}{{ else }}{{ .Values.server.port | quote }}{{ end }}
+        prometheus.io/path: "/metrics"
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "copilot-api-proxy.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: copilot-api-proxy
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - server
+            - --host
+            - {{ .Values.server.host | quote }}
+            - --port
+            - {{ .Values.server.port | quote }}
+            - --log-level
+            - {{ .Values.server.logLevel | quote }}
+            - --max-body-mb
+            - {{ .Values.server.maxBodyMb | quote }}
+            {{- if .Values.server.allowUnauthenticatedNetwork }}
+            - --allow-unauthenticated-network
+            {{- end }}
+            {{- if .Values.server.disableLitellmProbeIntercept }}
+            - --disable-litellm-probe-intercept
+            {{- end }}
+            {{- if .Values.ampLocal.enabled }}
+            - --amp-local
+            {{- end }}
+            {{- if .Values.ampLocal.enableCloud }}
+            - --enable-amp-cloud
+            {{- end }}
+            {{- if .Values.droidLocal.enabled }}
+            - --droid-local
+            {{- end }}
+            {{- if .Values.droidLocal.enableCloud }}
+            - --enable-droid-cloud
+            {{- end }}
+            {{- if or .Values.ampLocal.enabled .Values.droidLocal.enabled }}
+            - --search-provider
+            - {{ .Values.ampLocal.searchProvider | quote }}
+            - --search-model
+            - {{ .Values.ampLocal.searchModel | quote }}
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - --metrics-port
+            - {{ .Values.metrics.port | quote }}
+            {{- end }}
+            {{- if .Values.metrics.requireAuth }}
+            - --metrics-require-auth
+            {{- end }}
+            {{- range .Values.server.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: COPILOT_GITHUB_TOKEN_FILE
+              value: /var/run/secrets/copilot/github/{{ .Values.github.existingSecretKey }}
+            - name: PROXY_API_KEY_FILE
+              value: /var/run/secrets/copilot/api-key/{{ .Values.auth.existingSecretKey }}
+            {{- if and .Values.ampLocal.enabled (include "copilot-api-proxy.hasAmpGithubCredential" .) }}
+            - name: AMP_GITHUB_TOKEN_FILE
+              value: /var/run/secrets/copilot/amp-github/{{ .Values.ampGithub.existingSecretKey }}
+            {{- end }}
+            {{- if .Values.ampLocal.enabled }}
+            - name: AMP_THREADS_DIR
+              value: /data/amp-threads
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.server.port }}
+              protocol: TCP
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
+          livenessProbe:
+            {{- toYaml .Values.livenessProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.readinessProbe | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: github-token
+              mountPath: /var/run/secrets/copilot/github
+              readOnly: true
+            - name: api-key
+              mountPath: /var/run/secrets/copilot/api-key
+              readOnly: true
+            {{- if and .Values.ampLocal.enabled (include "copilot-api-proxy.hasAmpGithubCredential" .) }}
+            - name: amp-github-token
+              mountPath: /var/run/secrets/copilot/amp-github
+              readOnly: true
+            {{- end }}
+            {{- if .Values.ampLocal.enabled }}
+            - name: amp-threads
+              mountPath: /data/amp-threads
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.tmpVolume.sizeLimit }}
+        - name: github-token
+          secret:
+            secretName: {{ include "copilot-api-proxy.githubSecretName" . }}
+            defaultMode: 0440
+        - name: api-key
+          secret:
+            secretName: {{ include "copilot-api-proxy.authSecretName" . }}
+            defaultMode: 0440
+        {{- if and .Values.ampLocal.enabled (include "copilot-api-proxy.hasAmpGithubCredential" .) }}
+        - name: amp-github-token
+          secret:
+            secretName: {{ include "copilot-api-proxy.ampGithubSecretName" . }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if .Values.ampLocal.enabled }}
+        - name: amp-threads
+          emptyDir:
+            sizeLimit: {{ .Values.ampLocal.threadsVolume.sizeLimit }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

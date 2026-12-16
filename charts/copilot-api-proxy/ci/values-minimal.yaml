@@ -1,0 +1,8 @@
+# CI-only values: minimal inline secrets so `helm lint`/`helm template` can
+# satisfy the chart's startup-credential checks (templates/_checks.tpl)
+# without a live cluster. These are throwaway placeholder values, never for
+# real deployments.
+auth:
+  apiKey: ci-placeholder-proxy-api-key
+github:
+  token: ci-placeholder-github-token

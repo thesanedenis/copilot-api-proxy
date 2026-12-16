@@ -19,17 +19,47 @@ workflow:
 variables:
   REGISTRY_HOST: "gitlab-registry-agv.ndc.se"
   IMAGE_REPO: "${REGISTRY_HOST}/${CI_PROJECT_PATH}"
+  CHART_OCI_REPO: "${REGISTRY_HOST}/${CI_PROJECT_PATH}/chart"
+  CHART_DIR: "charts/copilot-api-proxy"
   CI_TOOLBOX_IMAGE: "localhost:5000/ci-toolbox:latest"
   RUST_BUILDER_IMAGE: "rust:1-trixie"
   RUNTIME_BASE_IMAGE: "debian:trixie-slim"
   CRANE_IMAGE: "gcr.io/go-containerregistry/crane:debug"
   CA_BUNDLE_PATH: "${CI_PROJECT_DIR}/.ci/ca-bundle.crt"
+  HELM_VERSION: "v3.22.2"
+  HELM_SHA256_LINUX_AMD64: "ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd"
+  KUBECONFORM_VERSION: "v0.8.0"
+  KUBECONFORM_SHA256_LINUX_AMD64: "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883"
 
 default:
   tags:
     - k8s
     - on-prem
     - linux
+
+# Reusable step: install a pinned, checksum-verified Helm CLI (no package
+# manager, no OS-dependent feature flags — plain static binary over HTTPS).
+.helm-install:
+  script: &helm_install_script
+    - |
+      curl -fsSL -o /tmp/helm.tar.gz "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+      echo "${HELM_SHA256_LINUX_AMD64}  /tmp/helm.tar.gz" | sha256sum -c -
+      tar -xzf /tmp/helm.tar.gz -C /tmp linux-amd64/helm
+      install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm
+      rm -rf /tmp/helm.tar.gz /tmp/linux-amd64
+    - helm version --short
+
+# Reusable step: install a pinned, checksum-verified kubeconform CLI for
+# schema-validating rendered manifests without a live cluster/API server.
+.kubeconform-install:
+  script: &kubeconform_install_script
+    - |
+      curl -fsSL -o /tmp/kubeconform.tar.gz "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+      echo "${KUBECONFORM_SHA256_LINUX_AMD64}  /tmp/kubeconform.tar.gz" | sha256sum -c -
+      tar -xzf /tmp/kubeconform.tar.gz -C /tmp kubeconform
+      install -m 0755 /tmp/kubeconform /usr/local/bin/kubeconform
+      rm -f /tmp/kubeconform.tar.gz
+    - kubeconform -v
 
 # Stage 1: Export enterprise CA bundle (Zscaler/Aryaka + GitLab Server TLS CA)
 # from the node-local ci-toolbox image so rootless Cargo and Crane jobs trust
@@ -91,6 +121,48 @@ rust:test-and-build:
       - .ci/layer.tar.gz
     expire_in: 1 day
 
+# Stage 2b: Lint and render the Helm chart against three representative value
+# combinations (minimal inline secrets; existingSecretName + Ingress +
+# ServiceMonitor + HPA + PDB; --amp-local/--droid-local + extra env/volumes),
+# then schema-validate every rendered manifest offline with kubeconform
+# (no live cluster/API server required).
+helm:lint-and-template:
+  stage: verify-and-build
+  image: "${RUST_BUILDER_IMAGE}"
+  needs:
+    - job: prepare:ca-bundle
+      artifacts: true
+  variables:
+    SSL_CERT_FILE: "${CA_BUNDLE_PATH}"
+  script:
+    - *helm_install_script
+    - *kubeconform_install_script
+    - helm lint "${CHART_DIR}"
+    - |
+      set -e
+      mkdir -p .ci/chart/rendered
+      # Default values alone must fail fast (missing required credentials) —
+      # this is the chart's templates/_checks.tpl guard working as intended.
+      if helm template guard "${CHART_DIR}" >/dev/null 2>.ci/chart/guard.err; then
+        echo "ERROR: expected 'helm template' with default values to fail (missing required credentials)" >&2
+        exit 1
+      fi
+      grep -q "is required" .ci/chart/guard.err
+      for f in "${CHART_DIR}"/ci/*.yaml; do
+        name="$(basename "${f}" .yaml)"
+        echo "=== helm lint: ${name} ==="
+        helm lint "${CHART_DIR}" -f "${f}"
+        echo "=== helm template: ${name} ==="
+        helm template "ci-${name}" "${CHART_DIR}" -f "${f}" > ".ci/chart/rendered/${name}.yaml"
+      done
+    - kubeconform -strict -summary -skip ServiceMonitor .ci/chart/rendered/*.yaml
+    - rm -f .ci/chart/guard.err
+  artifacts:
+    when: always
+    paths:
+      - .ci/chart/rendered/
+    expire_in: 1 day
+
 # Stage 3: Assemble non-root OCI image via Crane (works with cap_drop=["ALL"],
 # allowPrivilegeEscalation=false, privileged=false — no Docker daemon needed)
 # and push tags to gitlab-registry-agv.ndc.se.
@@ -139,4 +211,69 @@ oci:push-registry:
   artifacts:
     paths:
       - .ci/image-digest.txt
+    expire_in: 30 days
+
+# Stage 3b: Package the Helm chart and push it as an OCI artifact to the same
+# GitLab project registry as the container image, nested under /chart so it
+# never shares a tag namespace with image tags. Always publishes
+# "<Chart.yaml version>+<short-sha>" (Helm maps +/_ automatically against OCI
+# registries); the default branch also republishes the bare base version as a
+# floating "latest from main", and a SemVer-matching CI_COMMIT_TAG is
+# republished verbatim.
+helm:push-chart:
+  stage: publish
+  image: "${RUST_BUILDER_IMAGE}"
+  needs:
+    - job: helm:lint-and-template
+    - job: prepare:ca-bundle
+      artifacts: true
+  variables:
+    SSL_CERT_FILE: "${CA_BUNDLE_PATH}"
+    HELM_REGISTRY_CONFIG: "/tmp/helm-registry-config.json"
+    HELM_CACHE_HOME: "/tmp/helm-cache"
+    HELM_CONFIG_HOME: "/tmp/helm-config"
+    HELM_DATA_HOME: "/tmp/helm-data"
+  script:
+    - *helm_install_script
+    - mkdir -p .ci/chart
+    - printf '%s' "${CI_REGISTRY_PASSWORD}" | helm registry login "${REGISTRY_HOST}" -u "${CI_REGISTRY_USER}" --password-stdin
+    - |
+      BASE_VERSION="$(sed -n 's/^version: *//p' "${CHART_DIR}/Chart.yaml" | tr -d '"' | head -1)"
+      APP_VERSION="$(sed -n 's/^appVersion: *//p' "${CHART_DIR}/Chart.yaml" | tr -d '"' | head -1)"
+      echo "Resolved chart version=${BASE_VERSION} appVersion=${APP_VERSION}"
+      echo "${BASE_VERSION}" > .ci/chart/base_version.txt
+      echo "${APP_VERSION}" > .ci/chart/app_version.txt
+    - |
+      BASE_VERSION="$(cat .ci/chart/base_version.txt)"
+      APP_VERSION="$(cat .ci/chart/app_version.txt)"
+      VERSION_COMMIT="${BASE_VERSION}+${CI_COMMIT_SHORT_SHA}"
+      helm package "${CHART_DIR}" --destination .ci/chart --version "${VERSION_COMMIT}" --app-version "${APP_VERSION}"
+      helm push ".ci/chart/copilot-api-proxy-${VERSION_COMMIT}.tgz" "oci://${CHART_OCI_REPO}"
+      echo "${VERSION_COMMIT}" > .ci/chart/version_commit.txt
+    - |
+      BASE_VERSION="$(cat .ci/chart/base_version.txt)"
+      APP_VERSION="$(cat .ci/chart/app_version.txt)"
+      if [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-main}" ]; then
+        helm package "${CHART_DIR}" --destination .ci/chart --version "${BASE_VERSION}" --app-version "${APP_VERSION}"
+        helm push ".ci/chart/copilot-api-proxy-${BASE_VERSION}.tgz" "oci://${CHART_OCI_REPO}"
+      fi
+    - |
+      APP_VERSION="$(cat .ci/chart/app_version.txt)"
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        TAG_SEMVER="${CI_COMMIT_TAG#v}"
+        if printf '%s' "${TAG_SEMVER}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+          helm package "${CHART_DIR}" --destination .ci/chart --version "${TAG_SEMVER}" --app-version "${APP_VERSION}"
+          helm push ".ci/chart/copilot-api-proxy-${TAG_SEMVER}.tgz" "oci://${CHART_OCI_REPO}"
+        else
+          echo "WARNING: CI_COMMIT_TAG '${CI_COMMIT_TAG}' is not valid SemVer; skipping chart tag-version push" >&2
+        fi
+      fi
+    - |
+      VERSION_COMMIT="$(cat .ci/chart/version_commit.txt)"
+      printf 'Published oci://%s/copilot-api-proxy:%s\n' "${CHART_OCI_REPO}" "${VERSION_COMMIT}" | tee .ci/chart-digest.txt
+  after_script:
+    - rm -rf /tmp/helm-registry-config.json /tmp/helm-cache /tmp/helm-config /tmp/helm-data
+  artifacts:
+    paths:
+      - .ci/chart-digest.txt
     expire_in: 30 days

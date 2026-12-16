@@ -1,0 +1,25 @@
+{{- if .Values.tests.enabled -}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "copilot-api-proxy.fullname" . }}-test-connection
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "copilot-api-proxy.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": test
+spec:
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+  containers:
+    - name: wget
+      image: "{{ .Values.tests.image.repository }}:{{ .Values.tests.image.tag }}"
+      securityContext:
+        {{- toYaml .Values.securityContext | nindent 8 }}
+      command: ["wget"]
+      args:
+        - "--spider"
+        - "-q"
+        - "http://{{ include "copilot-api-proxy.fullname" . }}:{{ .Values.service.port }}/healthz"
+  restartPolicy: Never
+{{- end -}}

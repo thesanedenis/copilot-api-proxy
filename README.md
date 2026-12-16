@@ -361,6 +361,29 @@ In both modes, Droid LLM routes stay local:
 
 Under `--droid-local`, unsupported non-LLM Droid routes return `501 Not Implemented` instead of proxying upstream.
 
+## Kubernetes Deployment (Helm + Argo CD)
+
+A production-ready Helm chart lives at [`charts/copilot-api-proxy`](charts/copilot-api-proxy/README.md). It deploys a stateless `Deployment` + `Service` with:
+
+- `runAsNonRoot: true` / `runAsUser: 65532` / `readOnlyRootFilesystem: true` matching the Dockerfile's non-root user
+- Required-credential guards that fail `helm template`/`install` fast (instead of crash-looping) when no GitHub Copilot credential or proxy access key is configured
+- `COPILOT_GITHUB_TOKEN_FILE` / `PROXY_API_KEY_FILE` / `AMP_GITHUB_TOKEN_FILE` wired from either an `existingSecretName` (recommended, e.g. via an `ExternalSecret`) or a chart-managed `Secret`
+- A dedicated `--metrics-port` container port + `Service` for Prometheus scraping, separate from authenticated inference traffic, plus optional `ServiceMonitor`
+- Optional `Ingress`, `HorizontalPodAutoscaler`, and `PodDisruptionBudget`
+
+The chart is linted, rendered against three representative value combinations, and schema-validated with [`kubeconform`](https://github.com/yannh/kubeconform) in `.gitlab-ci.yml`, then published as an OCI artifact to the same GitLab project registry as the container image:
+
+```bash
+helm registry login gitlab-registry-agv.ndc.se
+helm upgrade --install copilot-proxy \
+  oci://gitlab-registry-agv.ndc.se/internal/platform-engineering-team/copilot-api-proxy/chart/copilot-api-proxy \
+  --version "0.1.0+<commit-short-sha>" \
+  --set auth.existingSecretName=copilot-proxy-api-key \
+  --set github.existingSecretName=copilot-proxy-github-token
+```
+
+See the chart's own README for the full `values.yaml` reference and an example Argo CD `Application` (OCI Helm source).
+
 ## How It Works
 
 1. `auth` runs GitHub's OAuth device flow and stores the GitHub token locally.

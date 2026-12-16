@@ -1,0 +1,35 @@
+copilot-api-proxy has been installed.
+
+1. Check rollout status:
+
+   kubectl --namespace {{ .Release.Namespace }} rollout status deployment/{{ include "copilot-api-proxy.fullname" . }}
+
+2. Port-forward and verify readiness:
+
+   kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "copilot-api-proxy.fullname" . }} 9876:{{ .Values.service.port }}
+   curl http://127.0.0.1:9876/readyz
+
+3. Run the bundled connectivity test:
+
+   helm test {{ .Release.Name }} --namespace {{ .Release.Namespace }}
+
+{{- if .Values.metrics.enabled }}
+
+4. Prometheus metrics are served on a dedicated port/Service:
+
+   kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "copilot-api-proxy.fullname" . }}-metrics {{ .Values.metrics.port }}:{{ .Values.metrics.port }}
+   curl http://127.0.0.1:{{ .Values.metrics.port }}/metrics
+{{- end }}
+
+{{- if .Values.server.allowUnauthenticatedNetwork }}
+
+WARNING: server.allowUnauthenticatedNetwork is true — this release accepts
+unauthenticated requests on 0.0.0.0. Only use this for throwaway/dev releases.
+{{- end }}
+
+{{- if and (not .Values.auth.existingSecretName) .Values.auth.apiKey }}
+
+NOTE: auth.apiKey was set inline in values and is stored in a chart-managed
+Secret. Prefer auth.existingSecretName (e.g. backed by an ExternalSecret) for
+production releases instead of committing the key to a values file.
+{{- end }}

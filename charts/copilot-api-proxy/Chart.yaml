@@ -1,0 +1,23 @@
+apiVersion: v2
+name: copilot-api-proxy
+description: Multi-protocol GitHub Copilot reverse proxy (OpenAI/Anthropic/Gemini-compatible) for LiteLLM, Amp, and Droid backends
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+icon: https://github.githubassets.com/images/modules/site/copilot/copilot.png
+home: https://github.com/thesanedenis/copilot-api-proxy
+sources:
+  - https://github.com/thesanedenis/copilot-api-proxy
+  - https://gitlab-agv.ndc.se/internal/platform-engineering-team/copilot-api-proxy
+keywords:
+  - github-copilot
+  - litellm
+  - openai-compatible
+  - anthropic-compatible
+  - gemini-compatible
+  - reverse-proxy
+  - argocd
+maintainers:
+  - name: platform-engineering-team
+annotations:
+  artifacthub.io/license: MIT

@@ -77,6 +77,18 @@ cargo test -- --nocapture
 cargo test test_name
 ```
 
+### Helm Chart
+
+```bash
+# Lint + render against the three CI value combinations
+helm lint charts/copilot-api-proxy -f charts/copilot-api-proxy/ci/values-minimal.yaml
+helm template test charts/copilot-api-proxy -f charts/copilot-api-proxy/ci/values-minimal.yaml
+
+# Package and inspect locally
+helm package charts/copilot-api-proxy --destination /tmp
+helm show chart /tmp/copilot-api-proxy-*.tgz
+```
+
 ### Manual Endpoint Checks
 
 ```bash
@@ -222,7 +234,19 @@ src/
 ├── token_counter.rs # Local token estimation for Anthropic and Gemini routes
 ├── error.rs         # Shared internal error enum with OpenAI-style responses
 └── web_backend/     # Amp web backend components for local mode
+
+charts/copilot-api-proxy/  # Helm chart (Deployment/Service/Ingress/HPA/PDB/ServiceMonitor) for Argo CD; see charts/copilot-api-proxy/README.md
 ```
+
+### CI/CD Pipeline (`.gitlab-ci.yml`)
+
+Three stages (`prepare` → `verify-and-build` → `publish`) on the rootless Kubernetes runner pool (`k8s`, `on-prem`, `linux`; `privileged: false`, `allow_privilege_escalation: false`, `cap_drop: ["ALL"]`):
+
+- `prepare:ca-bundle` exports the node's enterprise CA bundle so later HTTPS calls (crates.io, get.helm.sh, GitHub releases, the GitLab registry) are trusted.
+- `rust:test-and-build` runs `cargo test --locked`, builds the stripped release binary, and smoke-tests the non-loopback-without-key startup guard.
+- `helm:lint-and-template` lints the chart, confirms `helm template` with default values fails fast (`templates/_checks.tpl`), renders `charts/copilot-api-proxy/ci/*.yaml` value combinations, and schema-validates every rendered manifest with `kubeconform` (no live cluster needed).
+- `oci:push-registry` assembles the non-root container image with `crane mutate` (no Docker daemon) and pushes `:<short-sha>`, `:<branch-slug>`, `:latest` (default branch), and `:<git-tag>` to `gitlab-registry-agv.ndc.se/<project-path>`.
+- `helm:push-chart` packages and `helm push`es the chart as an OCI artifact to `gitlab-registry-agv.ndc.se/<project-path>/chart/copilot-api-proxy`, alongside the image in the same GitLab project registry. It always publishes `<Chart.yaml version>+<short-sha>` (Helm maps `+`↔`_` against OCI tags), republishes the bare base version on the default branch, and republishes a SemVer-matching `CI_COMMIT_TAG` verbatim.
 
 ---
 

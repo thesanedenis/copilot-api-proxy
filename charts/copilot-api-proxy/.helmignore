@@ -1,0 +1,10 @@
+# Patterns to ignore when building Helm packages.
+.git/
+.gitignore
+.gitlab-ci.yml
+ci/
+*.tgz
+.DS_Store
+*.swp
+*.bak
+*.orig
