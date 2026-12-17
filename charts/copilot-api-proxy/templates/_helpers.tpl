@@ -69,20 +69,3 @@ chart-managed one created by templates/secret-auth.yaml.
 {{- printf "%s-github-token" (include "copilot-api-proxy.fullname" .) -}}
 {{- end -}}
 {{- end -}}
-
-{{- define "copilot-api-proxy.ampGithubSecretName" -}}
-{{- if .Values.ampGithub.existingSecretName -}}
-{{- .Values.ampGithub.existingSecretName -}}
-{{- else -}}
-{{- printf "%s-amp-github-token" (include "copilot-api-proxy.fullname" .) -}}
-{{- end -}}
-{{- end -}}
-
-{{/*
-True when an Amp GitHub helper-bridge credential was configured at all (the
-volume/env wiring is skipped entirely otherwise, matching the binary's own
-AMP_GITHUB_TOKEN opt-in behavior).
-*/}}
-{{- define "copilot-api-proxy.hasAmpGithubCredential" -}}
-{{- if or .Values.ampGithub.existingSecretName .Values.ampGithub.token -}}true{{- end -}}
-{{- end -}}

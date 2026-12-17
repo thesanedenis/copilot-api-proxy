@@ -16,7 +16,6 @@ use copilot_api_proxy::{
     proxy::ProxyClient,
     security::SecurityPolicyConfig,
     server::{AppState, create_router},
-    web_backend::SearchProvider,
 };
 use serde_json::{Value, json};
 use std::sync::{
@@ -154,10 +153,6 @@ async fn token_exchange_sends_vscode_chat_identity_and_recovers_from_401_and_rev
     let proxy = Arc::new(ProxyClient::new(tm).unwrap());
     let app = create_router(AppState::with_proxy(
         proxy,
-        false,
-        false,
-        SearchProvider::None,
-        None,
         SecurityPolicyConfig::default(),
     ));
 
@@ -379,10 +374,6 @@ async fn litellm_v1_110_4_multiprotocol_routes_claude_betas_529_initiator_and_ze
     let proxy = Arc::new(ProxyClient::new(tm).unwrap());
     let app = create_router(AppState::with_proxy(
         proxy,
-        false,
-        false,
-        SearchProvider::None,
-        None,
         SecurityPolicyConfig {
             is_loopback_bind: false,
             proxy_api_key: Some("sk-litellm-backend-key".into()),
@@ -581,10 +572,6 @@ async fn expired_session_with_broken_exchange_returns_503_on_readyz_and_litellm_
     let proxy = Arc::new(ProxyClient::new(tm).unwrap());
     let app = create_router(AppState::with_proxy(
         proxy,
-        false,
-        false,
-        SearchProvider::None,
-        None,
         SecurityPolicyConfig::default(),
     ));
 

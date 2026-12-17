@@ -52,13 +52,10 @@ pub struct ClaudeRequestMetadata {
     pub is_vision: bool,
 }
 
-pub fn analyze_claude_request(
-    body: &[u8],
-    headers: Option<&HeaderMap>,
-) -> Result<ClaudeRequestMetadata, Error> {
+pub fn analyze_claude_request(body: &[u8]) -> Result<ClaudeRequestMetadata, Error> {
     let value: Value = serde_json::from_slice(body)
         .map_err(|e| Error::InvalidRequest(format!("Invalid JSON body: {e}")))?;
-    analyze_claude_value(&value, headers)
+    analyze_claude_value(&value)
 }
 
 pub fn extract_anthropic_model(body: &[u8]) -> Option<String> {
@@ -77,32 +74,11 @@ pub fn is_native_claude_model(model: &str) -> bool {
         || model.contains("opus")
 }
 
-pub fn validate_anthropic_headers(headers: &HeaderMap) -> Option<Response> {
-    let expected = std::env::var("ANTHROPIC_API_KEY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())?;
-
-    let provided = extract_client_api_key(headers);
-    if provided.as_deref() == Some(expected.as_str()) {
-        return None;
-    }
-
-    Some(error_response(
-        StatusCode::UNAUTHORIZED,
-        "authentication_error",
-        "Invalid API key. Please provide a valid Anthropic API key.",
-    ))
-}
-
-pub fn convert_claude_request(
-    body: Bytes,
-    headers: Option<&HeaderMap>,
-) -> Result<ClaudeConvertedRequest, Error> {
+pub fn convert_claude_request(body: Bytes) -> Result<ClaudeConvertedRequest, Error> {
     let value: Value = serde_json::from_slice(&body)
         .map_err(|e| Error::InvalidRequest(format!("Invalid JSON body: {e}")))?;
 
-    let metadata = analyze_claude_value(&value, headers)?;
+    let metadata = analyze_claude_value(&value)?;
 
     let openai_body = convert_claude_value_to_openai(&value)?;
     let body_bytes = serde_json::to_vec(&openai_body)
@@ -117,10 +93,7 @@ pub fn convert_claude_request(
     })
 }
 
-fn analyze_claude_value(
-    value: &Value,
-    headers: Option<&HeaderMap>,
-) -> Result<ClaudeRequestMetadata, Error> {
+fn analyze_claude_value(value: &Value) -> Result<ClaudeRequestMetadata, Error> {
     let model = value
         .get("model")
         .and_then(|v| v.as_str())
@@ -136,7 +109,7 @@ fn analyze_claude_value(
         .get("messages")
         .and_then(|v| v.as_array())
         .ok_or_else(|| Error::InvalidRequest("Missing required field: messages".to_string()))?;
-    let initiator = infer_initiator(messages, headers).to_string();
+    let initiator = infer_initiator(messages).to_string();
 
     let is_vision = messages.iter().any(|msg| {
         msg.get("content")
@@ -704,7 +677,7 @@ mod tests {
             ]
         });
 
-        let metadata = analyze_claude_request(body.to_string().as_bytes(), None).unwrap();
+        let metadata = analyze_claude_request(body.to_string().as_bytes()).unwrap();
         assert_eq!(metadata.initiator, "user");
         assert!(!metadata.is_vision);
     }
@@ -720,7 +693,7 @@ mod tests {
             ]
         });
 
-        let metadata = analyze_claude_request(human_followup.to_string().as_bytes(), None).unwrap();
+        let metadata = analyze_claude_request(human_followup.to_string().as_bytes()).unwrap();
         assert_eq!(metadata.initiator, "user");
         assert!(!metadata.is_vision);
 
@@ -733,7 +706,7 @@ mod tests {
             ]
         });
 
-        let tool_meta = analyze_claude_request(tool_followup.to_string().as_bytes(), None).unwrap();
+        let tool_meta = analyze_claude_request(tool_followup.to_string().as_bytes()).unwrap();
         assert_eq!(tool_meta.initiator, "agent");
     }
 
@@ -800,7 +773,7 @@ mod tests {
             ]
         });
 
-        let metadata = analyze_claude_request(body.to_string().as_bytes(), None).unwrap();
+        let metadata = analyze_claude_request(body.to_string().as_bytes()).unwrap();
         assert_eq!(metadata.initiator, "user");
         assert!(metadata.is_vision);
     }
@@ -824,25 +797,6 @@ fn error_response(status: StatusCode, error_type: &str, message: &str) -> Respon
             .status(StatusCode::INTERNAL_SERVER_ERROR)
             .body(Body::from("{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"response build error\"}}"))
             .unwrap())
-}
-
-fn extract_client_api_key(headers: &HeaderMap) -> Option<String> {
-    if let Some(value) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
-        let trimmed = value.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    if let Some(value) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-        let value = value.trim();
-        if value.len() >= 7 && value[..7].eq_ignore_ascii_case("bearer ") {
-            let token = value[7..].trim();
-            if !token.is_empty() {
-                return Some(token.to_string());
-            }
-        }
-    }
-    None
 }
 
 fn parse_upstream_error(bytes: &[u8]) -> Option<String> {

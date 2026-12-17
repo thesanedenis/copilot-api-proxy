@@ -1,13 +1,13 @@
 # Default values for copilot-api-proxy.
-# This chart deploys the Rust reverse proxy as a stateless Deployment behind a
-# ClusterIP Service, suitable for GitOps delivery through Argo CD.
+# Deploys the stateless multi-protocol reverse proxy (OpenAI, Anthropic Messages,
+# and Google Gemini v1beta) behind a ClusterIP Service for Argo CD GitOps delivery.
 
 replicaCount: 1
 
 image:
   # Published by .gitlab-ci.yml to the same GitLab project registry as this chart.
   repository: gitlab-registry-agv.ndc.se/internal/platform-engineering-team/copilot-api-proxy
-  # Defaults to .Chart.AppVersion when empty. Pin to a commit-sha tag (e.g. "cff8d0d7")
+  # Defaults to .Chart.AppVersion when empty. Pin to a commit-sha tag (e.g. "6b6c9d01")
   # for reproducible rollouts, or "main"/"latest" for a floating tag.
   tag: ""
   pullPolicy: IfNotPresent
@@ -27,47 +27,25 @@ server:
   host: "0.0.0.0"
   port: 9876
   logLevel: info
-  # Maximum request body & decompressed gzip payload size (MiB).
+  # Maximum request body size (MiB).
   maxBodyMb: 32
   # Explicit escape hatch to allow binding 0.0.0.0 without any access secret configured
-  # under `auth`. Leave false in every real deployment; the app refuses to start
-  # otherwise, which is the intended fail-closed behavior on non-loopback binds.
+  # under `auth`. Leave false in production; the binary refuses to start otherwise.
   allowUnauthenticatedNetwork: false
   # Disable implicit signature-based local interception of LiteLLM v1.110.4 health probes.
   disableLitellmProbeIntercept: false
   # Extra raw CLI arguments appended verbatim after the generated ones.
   extraArgs: []
 
-# -- Local Amp (ampcode.com-compatible) management API handling (`--amp-local`).
-ampLocal:
-  enabled: false
-  # Explicit opt-in to forward unmatched Amp management routes to ampcode.com.
-  enableCloud: false
-  # jina | tavily | brave | searxng | model | none
-  searchProvider: none
-  searchModel: gpt-5-mini
-  # Ephemeral emptyDir backing AMP_THREADS_DIR when enabled (lost on pod restart).
-  # Point extraVolumes/extraVolumeMounts at the same path instead for persistence.
-  threadsVolume:
-    sizeLimit: 256Mi
-
-# -- Local Droid (Factory-compatible) control-plane API handling (`--droid-local`).
-droidLocal:
-  enabled: false
-  # Explicit opt-in to forward non-LLM Droid control-plane routes to api.factory.ai.
-  enableCloud: false
-
 # -- Shared proxy access secret enforced uniformly across all functional routes
-# (Authorization: Bearer <key> or x-api-key: <key>). Mandatory in practice because
-# the container always binds 0.0.0.0 (see server.allowUnauthenticatedNetwork).
+# (Authorization: Bearer <key>, x-api-key: <key>, or x-goog-api-key / ?key= on /v1beta).
 auth:
   # Name of a pre-existing Secret to use instead of the chart-managed one below.
   # Recommended for production (e.g. populated by an ExternalSecret).
   existingSecretName: ""
   existingSecretKey: api-key
   # Convenience-only: when set and existingSecretName is empty, the chart creates
-  # a Secret from this plaintext value. Avoid committing real values to Git;
-  # prefer --set-string or a separate unversioned values file.
+  # a Secret from this value. Never commit plaintext secrets to Git.
   apiKey: ""
 
 # -- GitHub Copilot account credential, mounted as a file (COPILOT_GITHUB_TOKEN_FILE).
@@ -77,29 +55,20 @@ github:
   # Convenience-only, same caveat as auth.apiKey.
   token: ""
 
-# -- Dedicated read-only GitHub token for the --amp-local /api/internal/github-proxy/*
-# bridge (repos & search only). Only mounted when ampLocal.enabled is true and either
-# field below is set.
-ampGithub:
-  existingSecretName: ""
-  existingSecretKey: amp-github-token
-  token: ""
-
 # -- Prometheus metrics (`/metrics`, `0.0.4` exposition format).
 metrics:
   enabled: true
   # When enabled, served on a dedicated container port/Service via --metrics-port
-  # instead of the main authenticated port, so `/metrics` never needs to share
-  # an Ingress with inference traffic.
+  # instead of only on the main authenticated port.
   port: 9090
   # Require the proxy access secret on GET /metrics on the MAIN server port too
-  # (the dedicated metrics port above is always open to in-cluster scraping).
+  # (the dedicated metrics port above remains open to in-cluster scraping).
   requireAuth: false
   service:
     enabled: true
     type: ClusterIP
   # Plain `prometheus.io/*` pod annotations for annotation-based scrape discovery
-  # (no Prometheus Operator required).
+  # (OpenTelemetry Collector / Prometheus without Prometheus Operator CRDs).
   podAnnotations: true
   serviceMonitor:
     # Requires the Prometheus Operator `monitoring.coreos.com/v1` CRDs.
@@ -134,8 +103,8 @@ resources:
     cpu: "1"
     memory: 512Mi
 
-# -- Pod-level security context (fsGroup grants the mounted Secret volumes'
-# group read access to the container's non-root UID).
+# -- Pod-level security context (fsGroup grants mounted Secret volumes group read
+# access to the container's non-root UID 65532).
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
@@ -144,17 +113,15 @@ podSecurityContext:
   seccompProfile:
     type: RuntimeDefault
 
-# -- Container-level security context. Matches the Dockerfile's nonroot:65532
-# user; readOnlyRootFilesystem is supported because the binary only ever needs
-# to write to the mounted /tmp emptyDir (and, in --amp-local mode, the local
-# thread-cache emptyDir below).
+# -- Container-level security context matching the OCI image's nonroot:65532 user
+# with readOnlyRootFilesystem enabled.
 securityContext:
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: true
   capabilities:
     drop: ["ALL"]
 
-# -- Writable scratch space required for readOnlyRootFilesystem: true.
+# -- Writable scratch space for readOnlyRootFilesystem: true.
 tmpVolume:
   sizeLimit: 64Mi
 
@@ -176,9 +143,7 @@ readinessProbe:
   timeoutSeconds: 5
   failureThreshold: 3
 
-# -- Additional environment variables, mounts, and volumes for advanced wiring
-# (e.g. AMP_THREADS_DIR persistence, JINA_API_KEY/TAVILY_API_KEY/BRAVE_API_KEY/
-# SEARXNG_URL search-backend credentials, RUST_LOG overrides).
+# -- Additional environment variables, mounts, and volumes (e.g. RUST_LOG, custom CA).
 extraEnv: []
 extraEnvFrom: []
 extraVolumes: []

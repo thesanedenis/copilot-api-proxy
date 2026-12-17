@@ -32,27 +32,6 @@
         "extraArgs": { "type": "array", "items": { "type": "string" } }
       }
     },
-    "ampLocal": {
-      "type": "object",
-      "additionalProperties": true,
-      "properties": {
-        "enabled": { "type": "boolean" },
-        "enableCloud": { "type": "boolean" },
-        "searchProvider": {
-          "type": "string",
-          "enum": ["jina", "tavily", "brave", "searxng", "model", "none"]
-        },
-        "searchModel": { "type": "string" }
-      }
-    },
-    "droidLocal": {
-      "type": "object",
-      "additionalProperties": true,
-      "properties": {
-        "enabled": { "type": "boolean" },
-        "enableCloud": { "type": "boolean" }
-      }
-    },
     "auth": {
       "type": "object",
       "additionalProperties": true,
@@ -63,15 +42,6 @@
       }
     },
     "github": {
-      "type": "object",
-      "additionalProperties": true,
-      "properties": {
-        "existingSecretName": { "type": "string" },
-        "existingSecretKey": { "type": "string", "minLength": 1 },
-        "token": { "type": "string" }
-      }
-    },
-    "ampGithub": {
       "type": "object",
       "additionalProperties": true,
       "properties": {

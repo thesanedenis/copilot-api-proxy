@@ -1,4 +1,4 @@
-//! Shared LLM surface handlers reused by `/v1/*`, Amp, and Droid routes.
+//! Shared LLM surface handlers for OpenAI, Anthropic Messages, and Google Gemini (`/v1beta`).
 
 use crate::claude::{
     analyze_claude_request, build_native_claude_upstream_headers, convert_claude_request,
@@ -6,7 +6,10 @@ use crate::claude::{
     sanitize_native_claude_body,
 };
 use crate::error::Error;
-use crate::gemini::{convert_gemini_request, convert_openai_to_gemini_response};
+use crate::gemini::{
+    convert_gemini_request, convert_openai_to_gemini_response, gemini_error_from_proxy,
+    gemini_error_response, handle_gemini_count_tokens, parse_gemini_action,
+};
 use crate::health_probe::{ProbeSurface, detect_health_probe, respond_to_health_probe};
 use crate::initiator::{
     RequestAnalysis, analyze_openai_chat_completions, analyze_openai_responses,
@@ -15,22 +18,16 @@ use crate::proxy::forward_response;
 use crate::server::AppState;
 use crate::token_counter::handle_count_tokens;
 use axum::body::Bytes;
-use axum::http::{HeaderMap, Method};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
-use serde_json::Value;
 
-fn analyze_openai_request(
-    path: &str,
-    method: &Method,
-    body: &[u8],
-    headers: &HeaderMap,
-) -> Option<RequestAnalysis> {
+fn analyze_openai_request(path: &str, method: &Method, body: &[u8]) -> Option<RequestAnalysis> {
     if *method != Method::POST {
         return None;
     }
     match path {
-        "chat/completions" => Some(analyze_openai_chat_completions(body, Some(headers))),
-        "responses" => Some(analyze_openai_responses(body, Some(headers))),
+        "chat/completions" => Some(analyze_openai_chat_completions(body)),
+        "responses" => Some(analyze_openai_responses(body)),
         _ => None,
     }
 }
@@ -63,7 +60,7 @@ pub async fn handle_openai_passthrough(
 
     let content_type = headers.get("content-type").and_then(|v| v.to_str().ok());
     let query = query.map(|q| format!("?{}", q)).unwrap_or_default();
-    let analysis = analyze_openai_request(api_path, &method, &body, headers);
+    let analysis = analyze_openai_request(api_path, &method, &body);
 
     let resp = state
         .proxy
@@ -358,7 +355,7 @@ pub async fn handle_anthropic_compat(
             }
 
             let body = remap_anthropic_model_for_copilot(state, body).await;
-            let metadata = match analyze_claude_request(&body, Some(headers)) {
+            let metadata = match analyze_claude_request(&body) {
                 Ok(metadata) => metadata,
                 Err(err) => return Ok(error_from_proxy(err)),
             };
@@ -386,7 +383,7 @@ pub async fn handle_anthropic_compat(
                 return forward_response(resp).await;
             }
 
-            let converted = match convert_claude_request(body, Some(headers)) {
+            let converted = match convert_claude_request(body) {
                 Ok(converted) => converted,
                 Err(err) => return Ok(error_from_proxy(err)),
             };
@@ -426,23 +423,63 @@ pub async fn handle_anthropic_compat(
     }
 }
 
+/// Dispatch standard Google Gemini `/v1beta/{*path}` actions (`generateContent`,
+/// `streamGenerateContent`, `countTokens`), supporting both `models/{model}:{action}`
+/// and `publishers/google/models/{model}:{action}` path conventions.
+pub async fn handle_gemini_v1beta(
+    state: &AppState,
+    method: Method,
+    v1beta_subpath: &str,
+    body: Bytes,
+) -> Result<Response, Error> {
+    if method != Method::POST {
+        return Ok(gemini_error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "INVALID_ARGUMENT",
+            "Only POST is supported on Gemini v1beta action endpoints.",
+        ));
+    }
+
+    let Some((model, action)) = parse_gemini_action(v1beta_subpath) else {
+        return Ok(gemini_error_response(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            &format!("Unsupported Gemini v1beta path: /v1beta/{v1beta_subpath}"),
+        ));
+    };
+
+    match action {
+        "generateContent" | "streamGenerateContent" => {
+            let stream = action == "streamGenerateContent";
+            handle_gemini_generate_content(state, method, model, body, stream).await
+        }
+        "countTokens" => match handle_gemini_count_tokens(model, body).await {
+            Ok(resp) => Ok(resp),
+            Err(err) => Ok(gemini_error_from_proxy(err)),
+        },
+        _ => Ok(gemini_error_response(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            &format!("Unsupported Gemini action: {action}"),
+        )),
+    }
+}
+
 pub async fn handle_gemini_generate_content(
     state: &AppState,
     method: Method,
     model: &str,
-    query: Option<&str>,
     body: Bytes,
     stream: bool,
 ) -> Result<Response, Error> {
-    let query = query.map(|q| format!("?{}", q)).unwrap_or_default();
     let converted = match convert_gemini_request(model, body, stream) {
         Ok(c) => c,
-        Err(e) => return Ok(error_from_proxy(e)),
+        Err(e) => return Ok(gemini_error_from_proxy(e)),
     };
     let resp = match state
         .proxy
         .forward(
-            &format!("/chat/completions{}", query),
+            "/chat/completions",
             method,
             converted.body,
             Some("application/json"),
@@ -452,22 +489,12 @@ pub async fn handle_gemini_generate_content(
         .await
     {
         Ok(r) => r,
-        Err(e) => return Ok(error_from_proxy(e)),
+        Err(e) => return Ok(gemini_error_from_proxy(e)),
     };
     match convert_openai_to_gemini_response(resp, converted.model, converted.stream).await {
         Ok(r) => Ok(r),
-        Err(e) => Ok(error_from_proxy(e)),
+        Err(e) => Ok(gemini_error_from_proxy(e)),
     }
-}
-
-pub fn extract_model_field(body: &[u8]) -> Result<String, Error> {
-    let value: Value = serde_json::from_slice(body)
-        .map_err(|e| Error::InvalidRequest(format!("Invalid JSON body: {e}")))?;
-    value
-        .get("model")
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string)
-        .ok_or_else(|| Error::InvalidRequest("Missing required field: model".to_string()))
 }
 
 #[cfg(test)]

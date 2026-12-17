@@ -1,18 +1,13 @@
-//! Axum server: router, handlers, Prometheus metrics wiring, LiteLLM route normalization,
-//! and application state.
+//! Axum server: router, handlers, Prometheus metrics wiring, multi-protocol
+//! (OpenAI / Anthropic / Google Gemini `/v1beta`) dispatch, and application state.
 
-use crate::amp::AmpManagementProxy;
-use crate::amp::local::LocalAmpState;
 use crate::auth::TokenManager;
-use crate::droid::DroidManagementProxy;
-use crate::droid::local::LocalDroidState;
 use crate::error::Error;
 use crate::health_probe::{healthz_handler, readyz_handler};
 use crate::llm;
 use crate::metrics::{MetricsRegistry, metrics_handler, track_http_metrics_middleware};
 use crate::proxy::ProxyClient;
 use crate::security::{SecurityPolicyConfig, enforce_security_middleware};
-use crate::web_backend::SearchProvider;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{OriginalUri, Path, State};
@@ -27,73 +22,24 @@ pub struct AppState {
     pub proxy: Arc<ProxyClient>,
     pub metrics: Arc<MetricsRegistry>,
     pub security: Arc<SecurityPolicyConfig>,
-    pub amp_management: Arc<AmpManagementProxy>,
-    pub amp_local: Option<Arc<LocalAmpState>>,
-    pub droid_management: Arc<DroidManagementProxy>,
-    pub droid_local: Option<Arc<LocalDroidState>>,
 }
 
 impl AppState {
-    pub async fn new(
-        amp_local: bool,
-        droid_local: bool,
-        search_provider: SearchProvider,
-        search_model: Option<String>,
-        security: SecurityPolicyConfig,
-    ) -> Result<Self, Error> {
+    pub async fn new(security: SecurityPolicyConfig) -> Result<Self, Error> {
         let credential = crate::config::load_github_credential()?;
         let manager = Arc::new(TokenManager::from_credential(credential).await?);
         let proxy = Arc::new(ProxyClient::new(manager)?);
-        Ok(Self::with_proxy(
-            proxy,
-            amp_local,
-            droid_local,
-            search_provider,
-            search_model,
-            security,
-        ))
+        Ok(Self::with_proxy(proxy, security))
     }
 
     /// Build `AppState` from an existing `ProxyClient` (used by `new()` and router integration tests).
-    pub fn with_proxy(
-        proxy: Arc<ProxyClient>,
-        amp_local: bool,
-        droid_local: bool,
-        search_provider: SearchProvider,
-        search_model: Option<String>,
-        security: SecurityPolicyConfig,
-    ) -> Self {
+    pub fn with_proxy(proxy: Arc<ProxyClient>, security: SecurityPolicyConfig) -> Self {
         let metrics = Arc::clone(proxy.metrics());
         let security = Arc::new(security);
-        let amp_management = Arc::new(AmpManagementProxy::new());
-        let amp_local_state = if amp_local {
-            Some(Arc::new(LocalAmpState::new(
-                search_provider.clone(),
-                Arc::clone(&proxy),
-                search_model.clone(),
-                Arc::clone(&security),
-            )))
-        } else {
-            None
-        };
-        let droid_management = Arc::new(DroidManagementProxy::new());
-        let droid_local_state = if droid_local {
-            Some(Arc::new(LocalDroidState::new(
-                search_provider,
-                Arc::clone(&proxy),
-                search_model,
-            )))
-        } else {
-            None
-        };
         Self {
             proxy,
             metrics,
             security,
-            amp_management,
-            amp_local: amp_local_state,
-            droid_management,
-            droid_local: droid_local_state,
         }
     }
 }
@@ -133,11 +79,14 @@ pub fn create_router(state: AppState) -> Router {
         .route("/healthz", get(healthz_handler))
         .route("/readyz", get(readyz_handler))
         .route("/metrics", get(metrics_handler))
-        // Sanitized usage endpoint + LiteLLM prefix aliases (`FR-016`, `FR-017`)
+        // Sanitized usage endpoint + LiteLLM prefix aliases
         .route("/v1/usage", get(usage_handler))
         .route("/v1/v1/usage", get(usage_handler))
         .route("/usage", get(usage_handler))
-        // Root LLM aliases for LiteLLM `api_base` without `/v1` (`FR-017`)
+        // Google Gemini native `/v1beta/*` endpoints (+ `/v1/v1beta/*` prefix alias)
+        .route("/v1beta/{*path}", any(gemini_v1beta_handler))
+        .route("/v1/v1beta/{*path}", any(gemini_v1beta_handler))
+        // Root LLM aliases for LiteLLM `api_base` without `/v1`
         .route(
             "/chat/completions",
             any(|state, method, uri, headers, body| {
@@ -181,11 +130,9 @@ pub fn create_router(state: AppState) -> Router {
                 )
             }),
         )
-        // Canonical `/v1/*` and duplicated `/v1/v1/*` routes (`FR-017`)
+        // Canonical `/v1/*` and duplicated `/v1/v1/*` routes
         .route("/v1/v1/{*path}", any(proxy_handler))
         .route("/v1/{*path}", any(proxy_handler))
-        .merge(crate::api::routes())
-        .merge(crate::amp::root_routes())
         .layer(tower_http::limit::RequestBodyLimitLayer::new(max_body_bytes))
         .layer(axum::middleware::from_fn_with_state(
             security_state,
@@ -221,6 +168,15 @@ pub fn create_metrics_router(mut state: AppState) -> Router {
 
 async fn usage_handler(State(state): State<AppState>) -> Result<Response, Error> {
     state.proxy.fetch_sanitized_usage().await
+}
+
+async fn gemini_v1beta_handler(
+    State(state): State<AppState>,
+    method: Method,
+    Path(path): Path<String>,
+    body: Bytes,
+) -> Result<Response, Error> {
+    llm::handle_gemini_v1beta(&state, method, &path, body).await
 }
 
 async fn proxy_handler(

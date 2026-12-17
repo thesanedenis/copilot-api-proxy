@@ -130,7 +130,7 @@ rust:test-and-build:
 
 # Stage 2b: Lint and render the Helm chart against three representative value
 # combinations (minimal inline secrets; existingSecretName + Ingress +
-# ServiceMonitor + HPA + PDB; --amp-local/--droid-local + extra env/volumes),
+# ServiceMonitor + HPA + PDB; locked main-port metrics + extra env/volumes),
 # then schema-validate every rendered manifest offline with kubeconform
 # (no live cluster/API server required).
 helm:lint-and-template:

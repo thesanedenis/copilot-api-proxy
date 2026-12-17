@@ -14,7 +14,6 @@ use copilot_api_proxy::{
     proxy::ProxyClient,
     security::SecurityPolicyConfig,
     server::{AppState, create_metrics_router, create_router},
-    web_backend::SearchProvider,
 };
 use serde_json::json;
 use std::sync::{
@@ -124,10 +123,6 @@ async fn exports_prometheus_metrics_with_bounded_labels_and_zero_pii() {
     let proxy = Arc::new(ProxyClient::new(tm).unwrap());
     let state = AppState::with_proxy(
         proxy,
-        true,
-        false,
-        SearchProvider::None,
-        None,
         SecurityPolicyConfig {
             is_loopback_bind: false,
             proxy_api_key: Some("sk-k8s-key".into()),
@@ -228,14 +223,30 @@ async fn exports_prometheus_metrics_with_bounded_labels_and_zero_pii() {
         .await
         .unwrap();
 
-    // 5. Dynamic thread UUID path + `/v1/usage` lookup
+    // 5. Dynamic unknown UUID path + Gemini `/v1beta` model path + `/v1/usage` lookup
     let _ = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/threads/T-super-unique-thread-9999.md")
+                .uri("/unknown/T-super-unique-thread-9999")
                 .header("authorization", "Bearer sk-k8s-key")
                 .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1beta/models/gemini-2.5-pro-custom-999:countTokens")
+                .header("authorization", "Bearer sk-k8s-key")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"contents": [{"role": "user", "parts": [{"text": "hello"}]}]})
+                        .to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -277,7 +288,10 @@ async fn exports_prometheus_metrics_with_bounded_labels_and_zero_pii() {
     )
     .unwrap();
 
-    assert!(text.contains("copilot_proxy_build_info{version=\"0.1.0\"} 1"));
+    assert!(text.contains(&format!(
+        "copilot_proxy_build_info{{version=\"{}\"}} 1",
+        env!("CARGO_PKG_VERSION")
+    )));
     assert!(text.contains("copilot_proxy_session_healthy 1"));
     assert!(text.contains("copilot_proxy_token_exchanges_total{trigger=\"initial\",outcome=\"success\"} 1"));
     assert!(text.contains("copilot_proxy_token_exchanges_total{trigger=\"reactive_403\",outcome=\"success\"} 1"));
@@ -317,10 +331,6 @@ async fn metrics_require_auth_blocks_unauthenticated_scrape_when_enabled() {
     let proxy = Arc::new(ProxyClient::new(tm).unwrap());
     let app = create_router(AppState::with_proxy(
         proxy,
-        false,
-        false,
-        SearchProvider::None,
-        None,
         SecurityPolicyConfig {
             is_loopback_bind: false,
             proxy_api_key: Some("sk-metrics-locked".into()),
@@ -361,10 +371,6 @@ async fn dedicated_metrics_router_allows_internal_scrape_while_blocking_browser_
     let proxy = Arc::new(ProxyClient::new(tm).unwrap());
     let state = AppState::with_proxy(
         proxy,
-        false,
-        false,
-        SearchProvider::None,
-        None,
         SecurityPolicyConfig {
             is_loopback_bind: false,
             proxy_api_key: Some("sk-ingress-locked".into()),

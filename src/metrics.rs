@@ -511,8 +511,21 @@ fn normalize_method(method: &Method) -> &'static str {
 }
 
 /// Normalize arbitrary request paths into a small fixed set of canonical route labels
-/// so random thread/session/model path segments never create unbounded Prometheus series.
+/// so dynamic model names or path segments never create unbounded Prometheus series.
 pub fn normalize_inbound_route(path: &str) -> &'static str {
+    if path.starts_with("/v1beta/") || path.starts_with("/v1/v1beta/") {
+        if path.ends_with(":generateContent") {
+            return "/v1beta/generateContent";
+        }
+        if path.ends_with(":streamGenerateContent") {
+            return "/v1beta/streamGenerateContent";
+        }
+        if path.ends_with(":countTokens") {
+            return "/v1beta/countTokens";
+        }
+        return "/v1beta/other";
+    }
+
     let trimmed = path
         .strip_prefix("/v1/v1/")
         .or_else(|| path.strip_prefix("/v1/"))
@@ -530,13 +543,6 @@ pub fn normalize_inbound_route(path: &str) -> &'static str {
         "models" => "/v1/models",
         "messages" => "/v1/messages",
         "messages/count_tokens" => "/v1/messages/count_tokens",
-        _ if path.starts_with("/api/provider/openai/") => "/api/provider/openai",
-        _ if path.starts_with("/api/provider/anthropic/") => "/api/provider/anthropic",
-        _ if path.starts_with("/api/provider/google/") => "/api/provider/google",
-        _ if path.starts_with("/api/llm/o/") => "/api/llm/openai",
-        _ if path.starts_with("/api/llm/a/") => "/api/llm/anthropic",
-        _ if path.starts_with("/api/llm/g/") => "/api/llm/gemini",
-        _ if path.starts_with("/api/") => "/api/management",
         _ if path.starts_with("/v1/") => "/v1/other",
         _ => "/other",
     }
@@ -600,12 +606,22 @@ mod tests {
         assert_eq!(normalize_inbound_route("/messages"), "/v1/messages");
         assert_eq!(normalize_inbound_route("/responses"), "/v1/responses");
         assert_eq!(
-            normalize_inbound_route("/api/threads/T-019d90e9-random.md"),
-            "/api/management"
+            normalize_inbound_route("/v1beta/models/gemini-2.5-pro:generateContent"),
+            "/v1beta/generateContent"
         );
         assert_eq!(
-            normalize_inbound_route("/api/provider/google/v1beta/models/gemini-2.5-pro:generateContent"),
-            "/api/provider/google"
+            normalize_inbound_route(
+                "/v1beta/publishers/google/models/gemini-2.5-flash:streamGenerateContent"
+            ),
+            "/v1beta/streamGenerateContent"
+        );
+        assert_eq!(
+            normalize_inbound_route("/v1beta/models/gemini-2.5-pro:countTokens"),
+            "/v1beta/countTokens"
+        );
+        assert_eq!(
+            normalize_inbound_route("/unknown/random-uuid-9999"),
+            "/other"
         );
         assert_eq!(normalize_inbound_route("/metrics"), "/metrics");
     }

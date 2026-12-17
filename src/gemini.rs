@@ -398,6 +398,39 @@ fn extract_text_parts(parts: Option<&Value>) -> String {
 // Response conversion: OpenAI → Gemini
 // ---------------------------------------------------------------------------
 
+/// Build a Gemini-shaped `{ "error": { code, message, status } }` HTTP response.
+pub fn gemini_error_response(status: StatusCode, grpc_status: &str, message: &str) -> Response {
+    let error_body = serde_json::json!({
+        "error": {
+            "code": status.as_u16(),
+            "message": message,
+            "status": grpc_status,
+        }
+    });
+    let body = serde_json::to_vec(&error_body).unwrap_or_default();
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| {
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Body::from("{\"error\":{\"code\":500,\"message\":\"internal error\",\"status\":\"INTERNAL\"}}"))
+                .unwrap()
+        })
+}
+
+/// Map an internal `Error` into a Gemini-shaped error response.
+pub fn gemini_error_from_proxy(err: Error) -> Response {
+    let (status, grpc_status) = match &err {
+        Error::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT"),
+        Error::Auth(_) => (StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"),
+        Error::Upstream(_) => (StatusCode::BAD_GATEWAY, "UNAVAILABLE"),
+        Error::Config(_) | Error::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
+    };
+    gemini_error_response(status, grpc_status, &err.to_string())
+}
+
 /// Convert an OpenAI response (streaming or non-streaming) back to Gemini format.
 pub async fn convert_openai_to_gemini_response(
     resp: reqwest::Response,
