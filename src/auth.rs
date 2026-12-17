@@ -100,17 +100,44 @@ impl ClientIdentityProfile {
 // Device Flow
 // ============================================================================
 
-/// Run the GitHub OAuth Device Flow
+/// Run the GitHub OAuth Device Flow.
+///
+/// Interactive instructions are written to `stderr` so `auth --print-token`
+/// keeps `stdout` clean for scripting/piping.
 pub async fn run_device_flow() -> Result<String, Error> {
     let device = get_device_code().await?;
 
-    println!();
-    println!("Please authenticate with GitHub:");
-    println!("  1. Go to: {}", device.verification_uri);
-    println!("  2. Enter code: {}", device.user_code);
-    println!();
+    eprintln!();
+    eprintln!("Please authenticate with GitHub Copilot:");
+    eprintln!("  1. Go to: {}", device.verification_uri);
+    eprintln!("  2. Enter code: {}", device.user_code);
+    eprintln!();
 
     poll_for_token(&device.device_code, device.interval).await
+}
+
+/// Verify that a GitHub OAuth token can successfully exchange for a GitHub Copilot
+/// session token and return the resolved upstream Copilot API base URL.
+pub async fn verify_copilot_token(github_token: &str) -> Result<String, Error> {
+    let github_api_base = std::env::var("COPILOT_GITHUB_API_URL")
+        .unwrap_or_else(|_| DEFAULT_GITHUB_API_BASE.to_string());
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let credential = AccountCredentialSource {
+        token: github_token.to_string(),
+        source: CredentialSourceKind::CopilotEnv,
+    };
+    let identity = ClientIdentityProfile::from_env();
+    let resp = exchange_token(&client, &github_api_base, &credential, &identity).await?;
+    let api_base = resp
+        .endpoints
+        .get("api")
+        .cloned()
+        .unwrap_or_else(|| "https://api.individual.githubcopilot.com".to_string())
+        .trim_end_matches('/')
+        .to_string();
+    Ok(api_base)
 }
 
 #[derive(Deserialize)]

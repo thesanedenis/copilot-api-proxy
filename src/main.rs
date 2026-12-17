@@ -1,12 +1,13 @@
 //! copilot-api-proxy — Multi-protocol reverse proxy for GitHub Copilot API.
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use copilot_api_proxy::{
     auth, config,
     security::{SecurityCliOptions, SecurityPolicyConfig},
     server,
 };
+use std::path::PathBuf;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[derive(Parser)]
@@ -14,41 +15,58 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 #[command(about = "Multi-protocol reverse proxy for GitHub Copilot API (OpenAI, Anthropic, Gemini v1beta)")]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
+
+    #[command(flatten)]
+    server: ServerArgs,
+}
+
+#[derive(Args, Clone)]
+struct ServerArgs {
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    #[arg(short, long, default_value = "9876")]
+    port: u16,
+    #[arg(long, default_value = "info")]
+    log_level: String,
+    /// Shared access secret enforced uniformly across all functional routes.
+    /// Required when binding to non-loopback interfaces unless --allow-unauthenticated-network is passed.
+    #[arg(long)]
+    api_key: Option<String>,
+    /// Maximum request body size in MiB (default: 32).
+    #[arg(long)]
+    max_body_mb: Option<usize>,
+    /// Explicitly allow binding to non-loopback interfaces (e.g. 0.0.0.0) without an access secret.
+    #[arg(long)]
+    allow_unauthenticated_network: bool,
+    /// Disable implicit signature-based local interception of LiteLLM v1.110.4 health probes.
+    #[arg(long)]
+    disable_litellm_probe_intercept: bool,
+    /// Optional dedicated TCP port exposing `/metrics`, `/healthz`, and `/readyz` for Prometheus scraping.
+    #[arg(long)]
+    metrics_port: Option<u16>,
+    /// Require proxy access-key authentication on `GET /metrics` on the main server port.
+    #[arg(long)]
+    metrics_require_auth: bool,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run GitHub OAuth device-flow authentication and save token locally
-    Auth,
-    /// Start the HTTP reverse proxy server
-    Server {
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        #[arg(short, long, default_value = "9876")]
-        port: u16,
-        #[arg(long, default_value = "info")]
-        log_level: String,
-        /// Shared access secret enforced uniformly across all functional routes.
-        /// Required when binding to non-loopback interfaces unless --allow-unauthenticated-network is passed.
+    /// Run GitHub Copilot OAuth device-flow authentication (local file, mounted path, or stdout for K8s/Docker)
+    Auth {
+        /// Print the obtained GitHub Copilot token (`ghu_...`) to stdout instead of writing a file
+        /// (ideal for `docker run --rm -it` and `kubectl run --rm -it` secret bootstrap).
         #[arg(long)]
-        api_key: Option<String>,
-        /// Maximum request body size in MiB (default: 32).
+        print_token: bool,
+        /// Write the obtained token (`0600`) to an explicit file path (e.g. a mounted Docker volume).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Skip immediate verification against GitHub Copilot's `/copilot_internal/v2/token` endpoint.
         #[arg(long)]
-        max_body_mb: Option<usize>,
-        /// Explicitly allow binding to non-loopback interfaces (e.g. 0.0.0.0) without an access secret.
-        #[arg(long)]
-        allow_unauthenticated_network: bool,
-        /// Disable implicit signature-based local interception of LiteLLM v1.110.4 health probes.
-        #[arg(long)]
-        disable_litellm_probe_intercept: bool,
-        /// Optional dedicated TCP port exposing `/metrics`, `/healthz`, and `/readyz` for Prometheus scraping.
-        #[arg(long)]
-        metrics_port: Option<u16>,
-        /// Require proxy access-key authentication on `GET /metrics` on the main server port.
-        #[arg(long)]
-        metrics_require_auth: bool,
+        no_verify: bool,
     },
+    /// Start the HTTP reverse proxy server (default when no subcommand is given)
+    Server(ServerArgs),
 }
 
 #[tokio::main]
@@ -58,43 +76,69 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Auth => run_auth().await,
-        Commands::Server {
-            host,
-            port,
-            log_level,
-            api_key,
-            max_body_mb,
-            allow_unauthenticated_network,
-            disable_litellm_probe_intercept,
-            metrics_port,
-            metrics_require_auth,
-        } => {
-            let sec_opts = SecurityCliOptions {
-                host: host.clone(),
-                api_key,
-                max_body_mb,
-                allow_unauthenticated_network,
-                disable_litellm_probe_intercept,
-                metrics_require_auth,
-                metrics_port,
-            };
-            run_server(&host, port, &log_level, sec_opts).await
-        }
+        Some(Commands::Auth {
+            print_token,
+            output,
+            no_verify,
+        }) => run_auth(print_token, output, no_verify).await,
+        Some(Commands::Server(args)) => dispatch_server(args).await,
+        None => dispatch_server(cli.server).await,
     }
 }
 
-async fn run_auth() -> Result<()> {
-    init_tracing("copilot_api_proxy=debug");
+async fn dispatch_server(args: ServerArgs) -> Result<()> {
+    let sec_opts = SecurityCliOptions {
+        host: args.host.clone(),
+        api_key: args.api_key,
+        max_body_mb: args.max_body_mb,
+        allow_unauthenticated_network: args.allow_unauthenticated_network,
+        disable_litellm_probe_intercept: args.disable_litellm_probe_intercept,
+        metrics_require_auth: args.metrics_require_auth,
+        metrics_port: args.metrics_port,
+    };
+    run_server(&args.host, args.port, &args.log_level, sec_opts).await
+}
 
-    let token_path = config::token_path()?;
-    config::ensure_token_dir_for(&token_path)?;
+async fn run_auth(print_token: bool, output: Option<PathBuf>, no_verify: bool) -> Result<()> {
+    init_tracing("copilot_api_proxy=warn");
+
+    // Resolve destination before starting interactive flow unless printing to stdout.
+    let target_path = if print_token {
+        None
+    } else if let Some(explicit) = output {
+        config::ensure_token_dir_for(&explicit)?;
+        Some(explicit)
+    } else if let Some(default_path) = config::optional_token_path() {
+        match config::ensure_token_dir_for(&default_path) {
+            Ok(()) => Some(default_path),
+            Err(err) => {
+                eprintln!(
+                    "Note: default token directory is not writable ({err}); token will be printed to stdout instead."
+                );
+                None
+            }
+        }
+    } else {
+        eprintln!(
+            "Note: HOME is not set (container mode); token will be printed to stdout instead."
+        );
+        None
+    };
 
     let github_token = auth::run_device_flow().await?;
-    config::write_token(&token_path, &github_token)?;
 
-    println!("\nAuthentication successful!");
-    println!("Token saved to: {}\n", token_path.display());
+    if !no_verify {
+        let api_base = auth::verify_copilot_token(&github_token).await?;
+        eprintln!("Verified active GitHub Copilot entitlement (upstream: {api_base}).");
+    }
+
+    if let Some(path) = target_path {
+        config::write_token(&path, &github_token)?;
+        eprintln!("Authentication successful! Token saved to: {}", path.display());
+    } else {
+        eprintln!("Authentication successful! Copy the COPILOT_GITHUB_TOKEN below:");
+        println!("{github_token}");
+    }
 
     Ok(())
 }
@@ -147,6 +191,6 @@ fn init_tracing(default_filter: &str) {
 
     tracing_subscriber::registry()
         .with(filter)
-        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .init();
 }

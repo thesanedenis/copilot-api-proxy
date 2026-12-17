@@ -8,7 +8,6 @@ icon: https://github.githubassets.com/images/modules/site/copilot/copilot.png
 home: https://gitlab-agv.ndc.se/internal/platform-engineering-team/copilot-api-proxy
 sources:
   - https://gitlab-agv.ndc.se/internal/platform-engineering-team/copilot-api-proxy
-  - https://github.com/thesanedenis/copilot-api-proxy
 keywords:
   - github-copilot
   - litellm

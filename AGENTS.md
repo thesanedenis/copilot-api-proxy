@@ -29,10 +29,12 @@ cargo test --locked
 # Build optimized release binary
 cargo build --release --locked
 
-# Run interactive GitHub OAuth device flow (local workstation)
+# Run interactive GitHub OAuth device flow (local file, --output <PATH>, or --print-token for Docker/K8s)
 cargo run -- auth
+cargo run -- auth --print-token
 
-# Start proxy on loopback (127.0.0.1:9876)
+# Start proxy on loopback (127.0.0.1:9876 — `server` is the default when no subcommand is given)
+cargo run
 cargo run -- server
 
 # Start proxy in container/network mode with dedicated metrics port
